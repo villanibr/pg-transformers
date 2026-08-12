@@ -18,7 +18,7 @@ model; **probe-verified** = probe passed, models not yet exercised;
 | AWS Aurora PostgreSQL 17.9 | 3.1.10 | yes | [notes](notes/aws-aurora.md) | probe-verified |
 | AWS RDS PostgreSQL 17.10 | 3.1.10 | yes | [notes](notes/aws-rds.md) | probe-verified |
 | GCP Cloud SQL for PostgreSQL | ? | ? | plv8 is on the extension list; unconfirmed by us | untested |
-| GCP AlloyDB | ? | ? | | untested |
+| GCP AlloyDB PostgreSQL 18.3 | 3.2.3 | yes | [notes](notes/gcp-alloydb.md) | probe-verified |
 | Azure Database for PostgreSQL (Flexible) | ? | ? | check the allow-list for plv8 | untested |
 | Neon | ? | ? | plv8 documented as available | untested |
 | Supabase | ? | ? | plv8 documented as available | untested |
