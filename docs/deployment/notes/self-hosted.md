@@ -5,7 +5,8 @@ x86_64 containers).
 
 - `docker compose -f docker/compose.yml up -d` starts PostgreSQL 17 + plv8
   on port 5432, pulling the prebuilt multi-arch image from
-  `ghcr.io/exatodigital-legacy/postgres-plv8` (amd64 + arm64). To compile
+  `ghcr.io/exatodigital/postgres-plv8` (amd64 + arm64). The image is private
+  to the exatodigital org, so run `docker login ghcr.io` first. To compile
   plv8 from source instead, add the override: `docker compose -f
   docker/compose.yml -f docker/compose.build.yml up -d --build`. The
   `16-3.1.10` tag of the same image reproduces the plv8 3.1.x (V8 9.7)
