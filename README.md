@@ -247,7 +247,7 @@ binaries. That is why a database project needs a local toolchain:
 ## Quickstart
 
 ```sh
-git clone https://github.com/exatodigital-legacy/pg-transformers && cd pg-transformers
+git clone https://github.com/exatodigital/pg-transformers && cd pg-transformers
 pip install -e '.[export]'
 export PGT_DSN="host=... port=5432 user=... dbname=..."   # connection string; or --dsn per command
 
