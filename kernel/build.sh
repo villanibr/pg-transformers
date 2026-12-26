@@ -8,11 +8,14 @@ set -e
 cd "$(dirname "$0")"
 KEYS="${*:-$(python3 -c "import tomllib; print(' '.join(tomllib.load(open('../models.toml','rb'))))")}"
 mkdir -p ../artifacts
+# pgt_load() places the word table at __heap_base. Rust 1.97 and later no longer
+# export that symbol by default, so ask the linker for it.
+LINK="-C link-arg=--export=__heap_base"
 for k in $KEYS; do
-  PGT_MODEL="$k" RUSTFLAGS="-C target-feature=+simd128" \
+  PGT_MODEL="$k" RUSTFLAGS="-C target-feature=+simd128 $LINK" \
     cargo build --release --target wasm32-unknown-unknown
   cp target/wasm32-unknown-unknown/release/pgt_kernel.wasm "../artifacts/$k.wasm"
-  PGT_MODEL="$k" RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" \
+  PGT_MODEL="$k" RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd $LINK" \
     cargo build --release --target wasm32-unknown-unknown
   cp target/wasm32-unknown-unknown/release/pgt_kernel.wasm "../artifacts/$k.relaxed.wasm"
   echo "built artifacts/$k.wasm ($(wc -c < "../artifacts/$k.wasm") bytes)" \

@@ -65,6 +65,9 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
 
   // grow memory to fit static regions + dynamically-placed word table
   var heapBase = ex.__heap_base ? ex.__heap_base.value : ex.__heap_base;
+  // without it the word table would land on address 0, over the static weights
+  if (!(heapBase > 0))
+    plv8.elog(ERROR, 'the wasm for ' + mkey + ' does not export __heap_base; rebuild it with kernel/build.sh');
   var wordBase = (heapBase + 15) & ~15;
   var need = wordBase + wordBytes;
   var have = ex.memory.buffer.byteLength;
