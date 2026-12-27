@@ -82,6 +82,8 @@ TEXTS = SENTENCES + [
     # a mark that is stripped but decomposes does not stop the reordering
     "\u302e\u0344\U0001d165", "\u302f\u0f73\U0001d165",
     # clusters: a short one is replaced whole, a long one character by character
+    # joined only under the rules of Unicode 18, which the library does not have yet
+    "\u00bd\u094d\U00011b0a", "\u00bd\u094d\U00011103",
     "\u0958\u0300", "\u0915\u094d\u0958\u0300", "\u00bd\u0301", "\u00bd\u0301\u0301\u0301", "ﬁ\u0301", "\r\n",
     "\u0600a", "\u0600\u00bd", "\u1100\u1161\u11a8\u11a8", "\uac00\u11a8", "\u00a9\u200d\u00ae\u0300", "\u2122\u0308",
     "\u00a9\u200d\u2122\u0300", "a\u200d\u2122\u0300", "\u00a9\u0301\u200d\u2122\u0300", "\u00a9\u200d\u200d\u2122\u0300",

@@ -36,9 +36,13 @@ have to be recomputed too.
 List the models in the database, and check their kernels:
 
 ```sql
-select key, position('__heap_base'::bytea in wasm) > 0 as kernel_ok
+select key, position('__heap_base'::bytea in wasm) > 0 as kernel_ok,
+       position('__heap_base'::bytea in wasm_relaxed) > 0 as relaxed_kernel_ok
 from pgt_model order by key;
 ```
+
+Before 0.3 there is no `wasm_relaxed` column; leave that line out. An empty
+`relaxed_kernel_ok` means that no such kernel is stored.
 
 `false` means that the stored kernel lacks the symbol. Releases up to 0.3.3
 compute wrong embeddings with it, except for the last commits before 0.4,
@@ -76,6 +80,8 @@ to the exported ones, and stops with an error if not.
 
 0.4 adds two functions that `pgt_load` calls, `pgt_parse_vocab` and
 `pgt_load_chunk`. `load` lets every role that can run `pgt_load` run them too.
+Functions that you made `SECURITY DEFINER` stay so. Each function now has a
+fixed `search_path`, which replaces one that you set.
 
 The SQL functions are shared by all models in the database. If you leave out
 an installed model, `load` stops and lists it. `--allow-stale-models` loads
@@ -97,10 +103,16 @@ installed: an open session keeps the copy it has until it reconnects or calls
 
 ## 4. Recompute embeddings
 
-Recompute **all** stored embeddings of a model if either is true:
+Recompute **all** stored embeddings of a model if any of these is true:
 
 - the check in step 1 returned `false`;
-- you do not know which Rust version built the kernels that computed them.
+- you do not know which Rust version built the kernels that computed them;
+- it is an int8 model, and release 0.3.0 ran it on an x86 server with plv8
+  3.2 or later. V8 compiled that kernel wrongly there, and the first calls of
+  each session could return wrong embeddings;
+- the weights changed. `export` downloads the current version of the model
+  from HuggingFace. If `load --skip-weights` succeeds, the weights are still the
+  ones you had.
 
 If you know that all of those kernels were built by Rust older than 1.97, or
 from a version of this repository that already exported `__heap_base`, only
@@ -117,5 +129,9 @@ where d.body is not null
 The query also lists rows added since you saved the ids. If you did not save
 them, recompute everything. Drop
 `docs_tokens_before` when you are done.
+
+For `bge-m3` and `bge-m3-int8`, recompute also what you embedded by calling
+`pgt_embed_ids` with arrays that contain id 1 (`<pad>`): older kernels numbered
+the tokens after it wrongly.
 
 Query embeddings need no work, unless your application caches them.

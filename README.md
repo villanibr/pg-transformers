@@ -43,15 +43,16 @@ PyTorch original at cosine 1.000000 (a cosine similarity of 1.0 means the
 vectors point the same way, which is the comparison retrieval ranking is
 built on) with exact tokenizer id match, verified on a multilingual
 reference corpus plus an adversarial Unicode suite (emoji, CJK, zero-width
-and bidi characters, ligatures). `pg-transformers verify` reruns that proof
-against your database. In each session `pgt_load` checks everything it reads
+and bidi characters, ligatures). `pg-transformers verify` compares your
+database with the reference corpus; the Unicode suite is in `tests/`. In each session `pgt_load` checks everything it reads
 against the sha256 recorded when the model was loaded, and then runs a
 self-test on two or three short texts: their token ids must equal
 HuggingFace's and their embeddings must match PyTorch's. If either check
 fails it raises an error and the model cannot be used. The self-test covers
-only those texts; `verify` is the full comparison. Each model also has an
+only those texts; `verify` covers the whole corpus. Each model also has an
 int8 variant (weights compressed to 8-bit integers) that trades exact parity
-(cosine still at or above 0.996) for a 3x smaller memory footprint and the
+(worst cosine on the corpus 0.996; `load` and `verify` refuse a model below
+0.995) for a 3x smaller memory footprint and the
 highest throughput of the set, up to 2x fp32; the benchmarks below have the
 numbers.
 
@@ -297,9 +298,9 @@ so sessions live long.
 
 Export and load every installed model again, in one `load` command, then
 reconnect your sessions. Models stored by older releases are refused until you
-do. Some stored embeddings have to be recomputed: all of them if you do not
-know which Rust version built the old kernels, otherwise the ones whose token
-ids changed. [docs/upgrading.md](docs/upgrading.md) has the steps and the
+do. Some stored embeddings have to be recomputed: all of them unless you know
+that the old kernels were good, and then only the ones whose token ids
+changed. [docs/upgrading.md](docs/upgrading.md) has the steps and the
 queries that find them.
 
 ## How it works

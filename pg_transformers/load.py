@@ -38,6 +38,7 @@ from . import registry, wasm_check
 
 FORMAT = 2                # meta.format written by export; pgt_load checks it too
 CHUNK = 32 * 1024 * 1024  # bytea chunk size; pgt_load reads one at a time
+WEIGHT_FILES = {"pgt_rest": "rest.bin", "pgt_word": "word.bin"}
 SELFTEST_MAX_IDS = 32     # the self-test runs in every session, so keep it short
 
 
@@ -110,14 +111,19 @@ class _Artifacts:
             self.wasm_relaxed = (self._wasm(relaxed)
                                  if os.path.exists(self.path(relaxed)) else None)
             self.vocab = {kind: self._read(name) for kind, name in vocab_files(key, self.meta)}
-            self.weights = {"pgt_rest": self.path(f"{key}_rest.bin"),
-                            "pgt_word": self.path(f"{key}_word.bin")}
+            if self.wasm_relaxed == self.wasm:
+                raise ValueError(f"{relaxed} is the same as {key}.wasm; build both again with kernel/build.sh")
+            self.weights = {t: self.path(f"{key}_{name}") for t, name in WEIGHT_FILES.items()}
+            refs = self._read(f"{key}_refs.json")
             self._check_sizes()
-            self._check_files()
+            self.chunks = {}
+            found = {"refs.json": _sha(refs), **{f"{k}.json": _sha(v) for k, v in self.vocab.items()}}
+            for table, path in self.weights.items():
+                self.chunks[table], found[WEIGHT_FILES[table]] = _file_hashes(path)
+            self._check_files(found)
             for data in self.vocab.values():
                 json.loads(data)
-            refs = json.loads(self._read(f"{key}_refs.json"))
-            self.chunks = {t: _file_hashes(p) for t, p in self.weights.items()}
+            refs = json.loads(refs)
         except FileNotFoundError as e:
             raise LoadError(f"{key}: missing artifact {e.filename}; run kernel/build.sh "
                             f"{key} and pg-transformers export {key}") from e
@@ -148,6 +154,18 @@ class _Artifacts:
                             "files") if k not in self.meta]
         if lost:
             raise ValueError(f"meta.json has no {', '.join(lost)}; run pg-transformers export {self.key} again")
+        # files of another model, or exported before models.toml changed
+        reg = registry.model(self.key)
+        want = {"key": self.key, "hf_id": reg["hf_id"], "V": reg["vocab_size"], "H": reg["hidden"],
+                "L": reg["layers"], "I": reg["intermediate"], "maxn": reg["max_tokens"],
+                "pos_offset": reg["pos_offset"], "pool_cls": reg["pooling"] == "cls",
+                "tokenizer": reg["tokenizer"], "quant": reg.get("quant") or None}
+        if reg.get("revision"):
+            want["revision"] = reg["revision"]
+        for k, v in want.items():
+            if self.meta.get(k) != v:
+                raise ValueError(f"meta.json has {k} = {self.meta.get(k)!r}, models.toml says {v!r}; "
+                                 f"run pg-transformers export {self.key} again")
 
     def _check_sizes(self):
         want = {"pgt_word": self.meta["word_bytes"],
@@ -157,14 +175,12 @@ class _Artifacts:
             if size != want[table]:
                 raise ValueError(f"{path} has {size} bytes, meta.json says {want[table]}")
 
-    def _check_files(self):
+    def _check_files(self, found):
         """The self-test covers a small part of the weights, so a damaged copy
-        has to be found here."""
+        has to be found here. found has the sha256 of what was read."""
         for name in artifact_files(self.meta):
-            path = self.path(f"{self.key}_{name}")
-            with open(path, "rb") as f:
-                got = hashlib.file_digest(f, "sha256").hexdigest()
-            if got != self.meta["files"].get(name):
+            if found[name] != self.meta["files"].get(name):
+                path = self.path(f"{self.key}_{name}")
                 raise ValueError(f"{path} is damaged: its sha256 is not the one that export "
                                  f"recorded in meta.json; copy it or export {self.key} again")
 
@@ -248,9 +264,11 @@ def _check_stored(cur, m):
         sums[table] = [h for _, h in stored]
         if stored == m.chunks[table]:
             continue
-        # weights stored earlier may be cut at other sizes; hash the file the same way
-        sizes = [size for size, _ in stored]
-        if sum(sizes) != os.path.getsize(path) or _file_hashes(path, sizes) != stored:
+        # weights stored earlier may be cut at other sizes; hash the file the same
+        # way, and all of it again, because it may have changed since the first check
+        sizes = [size or 0 for size, _ in stored]
+        if (sum(sizes) != os.path.getsize(path)
+                or _file_hashes(path, sizes) != (stored, m.meta["files"][WEIGHT_FILES[table]])):
             bad.append(table)
     if bad:
         raise LoadError(f"{m.key}: the stored {', '.join(bad)} differ from the artifacts"
@@ -259,17 +277,17 @@ def _check_stored(cur, m):
 
 
 def _file_hashes(path, sizes=None):
-    """[(bytes, sha256)] of consecutive pieces, CHUNK bytes each by default."""
-    out = []
+    """([(bytes, sha256)] of consecutive pieces, sha256 of all of them), from one
+    read of the file. The pieces have CHUNK bytes by default."""
+    out, whole = [], hashlib.sha256()
     with open(path, "rb") as f:
-        if sizes is None:
-            while data := f.read(CHUNK):
-                out.append((len(data), _sha(data)))
-        else:
-            for size in sizes:
-                data = f.read(size)
-                out.append((len(data), _sha(data)))
-    return out
+        for size in sizes or iter(lambda: CHUNK, None):
+            data = f.read(size)
+            if sizes is None and not data:
+                break
+            out.append((len(data), _sha(data)))
+            whole.update(data)
+    return out, whole.hexdigest()
 
 
 def _dump(meta, **options):

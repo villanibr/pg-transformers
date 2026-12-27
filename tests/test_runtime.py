@@ -327,7 +327,7 @@ def test_cancelled_load_leaves_a_usable_session(db):
 
 
 def test_cancelled_query_after_embedding_leaves_the_server_up(db):
-    """plv8 3.2.5 as released fails this on PostgreSQL 19: once a session has
+    """plv8 3.2.5 as released fails this on PostgreSQL 19 on Arm: once a session has
     called plv8, a cancel of any query crashes the whole server. See
     docker/plv8-pg19-signals.patch."""
     with session(db) as other, session(db) as c:
@@ -503,12 +503,74 @@ def test_upgrade_keeps_the_rights_of_application_roles(empty_db):
         _admin(f"drop role {role}")
 
 
+def test_public_gets_no_rights_it_did_not_have(empty_db):
+    """Like above, but with only the functions that exist locked down."""
+    install_old(empty_db)
+    with session(empty_db) as c:
+        c.execute("revoke execute on all functions in schema public from public")
+    load(KEY, dsn=empty_db)
+    with session(empty_db) as c:
+        for f in ("pgt_load(text,text)", "pgt_parse_vocab(text)", "pgt_load_chunk(bytea,text)"):
+            assert not one(c, "select has_function_privilege('public', %s, 'execute')", f)
+
+
+def test_security_definer_survives_an_upgrade(empty_db):
+    """A role that may only call pgt_embed, and cannot read the tables."""
+    install_old(empty_db)
+    role = "pgt_test_" + uuid.uuid4().hex[:12]
+    _admin(f"create role {role}")
+    try:
+        with session(empty_db) as c:
+            c.execute(f"""alter function pgt_embed(text, text) security definer;
+                revoke execute on all functions in schema public from public;
+                grant execute on function pgt_embed(text, text) to {role}""")
+        for _ in range(2):   # an upgrade from 0.3.3, then a reload
+            load(KEY, dsn=empty_db)
+            with session(empty_db) as c:
+                assert one(c, "select count(*) from pg_proc where prosecdef and proname like 'pgt\\_%%'") == 1
+                c.execute(f"set role {role}")
+                assert_good(c)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    c.execute("select 1 from pgt_model")
+        with session(empty_db) as c:
+            c.execute(f"drop owned by {role}")
+    finally:
+        _admin(f"drop role {role}")
+
+
+@pytest.mark.parametrize("path", ["''", "pg_catalog", "pg_temp, public"])
+def test_search_path_of_the_caller_does_not_matter(db, path):
+    with session(db) as c:
+        for table in ("pgt_model", "pgt_rest", "pgt_word", "pgt_vocab"):
+            c.execute(f"create temp table {table} (like public.{table})")   # empty
+        c.execute(f"set search_path = {path}")
+        ref = refs()[0]
+        vec = one(c, "select public.pgt_embed(%s, %s)", KEY, ref["text"])
+        assert cosine_and_norm(vec, ref["emb"])[0] > 0.99
+        assert one(c, "select public.pgt_load(%s)", KEY).startswith("already loaded")
+
+
+def test_install_in_another_schema(empty_db):
+    with session(empty_db) as c:
+        c.execute("create schema \"My schema\"")
+    dsn = conninfo.make_conninfo(empty_db, options="-c search_path=\"My\\ schema\"")
+    load(KEY, dsn=dsn)
+    with session(empty_db) as c:
+        ref = refs()[0]
+        vec = one(c, 'select "My schema".pgt_embed(%s, %s)', KEY, ref["text"])
+        assert cosine_and_norm(vec, ref["emb"])[0] > 0.99
+
+
 def test_a_load_does_not_hold_the_weights_twice(db):
     """plv8 keeps query results until the function ends, so chunks must not be
     query results: with bge-m3 that would be 2.2GB more."""
     peak = r"select substring(pg_read_file('/proc/self/status') from 'VmHWM:\s+(\d+)')::int / 1024"
     n = 24
+    query = '''plv8.execute("select pgt_load_chunk(c, encode(sha256(c), 'hex')) from (select chunk || ''::bytea as c from " +
+          "(select chunk from " + tbl + " where key=$1 order by idx offset 0) a offset 0) b", [mkey]);'''
     with session(db) as c:
+        # the test below measures a copy of this query, so it has to be the one in use
+        assert query in one(c, "select prosrc from pg_proc where proname = 'pgt_load'")
         c.execute("create table big (key text, idx int, chunk bytea, primary key (key, idx))")
         c.execute("alter table big alter chunk set storage external")
         c.execute("insert into big select 'x', i, convert_to(repeat('0123456789abcdef', 1048576), 'UTF8') "
@@ -517,10 +579,10 @@ def test_a_load_does_not_hold_the_weights_twice(db):
         c.execute("select pgt_load(%s)", (KEY,))
         before = one(c, peak)
         c.execute("""create function pg_temp.run() returns int language plv8 as $$
-            var n = 0; globalThis.__pgt2_sink = function (c) { n += c.length || c.byteLength; };
-            plv8.execute("select pgt_load_chunk(c, encode(sha256(c), 'hex')) from (select chunk || ''::bytea as c from " +
-              "(select chunk from big order by idx offset 0) a offset 0) b");
-            delete globalThis.__pgt2_sink; return n $$""")
+            var n = 0, tbl = 'big', mkey = 'x';
+            globalThis.__pgt2_sink = function (c) { n += c.length || c.byteLength; };
+            QUERY
+            delete globalThis.__pgt2_sink; return n $$""".replace("QUERY", query))
         assert one(c, "select pg_temp.run()") == n * 2 ** 24
         assert one(c, peak) - before < n * 16 / 2   # MB
 
@@ -661,12 +723,28 @@ def _cut_refs(art):
     (lambda a: _damage_file(a, "word.bin", 5_000_000), "word.bin is damaged"),
     (lambda a: _edit_json(a / f"{KEY}_refs.json", lambda r: r[:-1]), "refs.json is damaged"),
     (lambda a: _edit_json(a / f"{KEY}_meta.json", lambda m: m.pop("files") and None), "has no files"),
+    (lambda a: _edit_json(a / f"{KEY}_meta.json", lambda m: m.update(key="other-model")), "has key = 'other-model'"),
+    (lambda a: _edit_json(a / f"{KEY}_meta.json", lambda m: m.update(hf_id="x/y")), "has hf_id = 'x/y'"),
+    (lambda a: shutil.copyfile(a / f"{KEY}.wasm", a / f"{KEY}.relaxed.wasm"), "is the same as"),
 ], ids=["no-weights", "short-weights", "wasm-exports", "old-format", "no-decomposed-text",
-        "damaged-weights", "damaged-words", "damaged-refs", "no-checksums"])
+        "damaged-weights", "damaged-words", "damaged-refs", "no-checksums",
+        "other-key", "other-hf-model", "relaxed-is-baseline"])
 def test_bad_artifacts_stop_before_the_database(art, break_it, message):
     break_it(art)
     with pytest.raises(LoadError, match=message):
         load(KEY, dsn="host=127.0.0.1 port=1 connect_timeout=1")  # never reached
+
+
+def test_file_changed_during_the_load(db, art, monkeypatch):
+    """For example by an export that runs at the same time."""
+    store = loader._store
+
+    def change_then_store(*args):
+        _damage_file(art, "word.bin", 5_000_000)
+        store(*args)
+    monkeypatch.setattr(loader, "_store", change_then_store)
+    with pytest.raises(LoadError, match="pgt_word differ from the artifacts"):
+        load(KEY, dsn=db)
 
 
 def test_one_bad_model_stops_the_whole_command(empty_db, art):

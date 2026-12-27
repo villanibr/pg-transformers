@@ -27,6 +27,8 @@ KEYS = os.environ.get("PGT_MODELS", "").split(",") if os.environ.get("PGT_MODELS
 def test_parity(key, flavor):
     refs = os.path.join(registry.artifacts_dir(), f"{key}_refs.json")
     if not os.path.exists(refs):
-        pytest.skip(f"no artifacts for {key}; run export+load first")
+        # asked for by name: a skip would look like a pass
+        (pytest.fail if os.environ.get("PGT_MODELS") else pytest.skip)(
+            f"no artifacts for {key}; run export+load first")
     refs_emb = int(os.environ.get("PGT_REFS_EMB", "0"))
     assert verify(key, refs_emb=refs_emb, flavor=flavor), f"{key} failed parity"

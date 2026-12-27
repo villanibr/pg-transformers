@@ -6,7 +6,8 @@
 # them against the real model and fails loudly on any mismatch.
 #
 # Constraints (SIMD kernel): hidden, intermediate and hidden/heads must be
-# multiples of 16. Architecture must be post-LN BERT/XLM-R shaped.
+# multiples of 16; int8 needs hidden and intermediate to be multiples of 128.
+# Architecture must be post-LN BERT/XLM-R shaped.
 # pos_offset: 0 for BERT, 2 for RoBERTa-family position numbering.
 #
 # Variant entries: `base = "<key>"` inherits every field from that entry

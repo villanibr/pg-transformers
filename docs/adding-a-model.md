@@ -9,7 +9,8 @@ ports without code changes.
 - Architecture: BERT or XLM-R shaped, post-LayerNorm, GELU FFN. RoPE models,
   pre-LN models, and decoder LLMs need kernel changes.
 - Dims: `hidden`, `intermediate` and `hidden/heads` must be multiples of 16
-  (the SIMD dot product's unroll). Checked at build time.
+  (the SIMD dot product's unroll). For int8, `hidden` and `intermediate` must
+  be multiples of 128. Checked at build time.
 - Tokenizer: WordPiece (cased or uncased) or sentencepiece unigram. A new
   tokenizer family needs a new plv8 function. The exporter stops when the
   tokenizer has a setting that the SQL functions do not implement.

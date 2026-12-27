@@ -35,6 +35,14 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+-- CREATE OR REPLACE turns SECURITY DEFINER off. Remember which functions had it;
+-- the end of this file turns it on again.
+DO $$ BEGIN
+  PERFORM set_config('pgt.definer', coalesce(string_agg(oid::text, ' '), ''), false)
+  FROM pg_proc WHERE prosecdef AND proname LIKE 'pgt\_%'
+                 AND pronamespace = quote_ident(current_schema())::regnamespace;
+END $$;
+
 -- pre-0.3 installs have a one-argument pgt_load; drop it so the call
 -- pgt_load(key) resolves unambiguously to the two-argument form below
 DROP FUNCTION IF EXISTS pgt_load(text);
@@ -156,8 +164,8 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
     ex.prep();  // int8 kernels precompute weight row sums
 
     var parsed = plv8.find_function('pgt_parse_vocab')(mkey);
-    plv8.execute("select kind, encode(sha256(convert_to(data, 'UTF8')), 'hex') as sum from pgt_vocab where key=$1",
-      [mkey]).forEach(function (r) { check('tokenizer data', r.sum, sums.vocab[r.kind]); });
+    for (var k in sums.vocab) check('tokenizer data', parsed.sums[k], sums.vocab[k]);
+    check('tokenizer data', Object.keys(parsed.sums).length, Object.keys(sums.vocab).length);
     return { ex: ex, meta: meta, vocab: parsed.vocab, kind: parsed.kind, flavor: use,
              bytes: wordBytes + restBytes + qwBytes };
   }
@@ -182,6 +190,11 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
     if (!Array.isArray(tests) || tests.length < 2 || !(meta.min_cosine > 0 && meta.min_cosine <= 1) || !meta.sha256)
       plv8.elog(ERROR, "model '" + mkey + "' is stored without a self-test or checksums; load it again: " +
         'pg-transformers load ' + mkey);
+
+    // left behind only if V8 was stopped in the middle of an earlier load,
+    // which skips the finally blocks below
+    delete cache[mkey + '#candidate'];
+    delete globalThis.__pgt2_sink;
 
     // Releases before 0.4 kept their models in globalThis.__pgt, which nothing
     // here reads. Drop them first, or the session holds two models at once.
@@ -242,7 +255,8 @@ $js$;
 
 -- Internal: reads a model's pgt_vocab rows and builds the lookup tables the
 -- tokenizers use. Call it from plv8 through find_function; it returns
--- { kind, vocab } as JavaScript objects, which SQL cannot show.
+-- { kind, vocab, sums } as JavaScript objects, which SQL cannot show. sums has
+-- the sha256 of each row, from the same query as the data it parsed.
 --
 -- The data comes from pg_transformers/tokenizer_data.py and maps.py, which
 -- measure it from the HuggingFace tokenizers library. The tokenizers below must
@@ -250,7 +264,8 @@ $js$;
 -- String.normalize, non-ASCII toLowerCase or Unicode regex classes.
 CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8 AS $js$
   // data || '': see the rules for reading tables in pgt_load
-  var rows = plv8.execute("select kind, data || '' as data from pgt_vocab where key=$1", [mkey]), D = {};
+  var rows = plv8.execute("select kind, data, encode(sha256(convert_to(data, 'UTF8')), 'hex') as sum from " +
+    "(select kind, data || '' as data from pgt_vocab where key=$1 offset 0) a", [mkey]), D = {}, sums = {};
   for (var i = 0; i < rows.length; i++) {
     var d = JSON.parse(rows[i].data);
     if (d.format !== 2)
@@ -258,6 +273,7 @@ CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8
         (d.format || 1) + ', these functions need format 2; export and load it again: ' +
         'pg-transformers export ' + mkey + ' && pg-transformers load ' + mkey);
     D[rows[i].kind] = d;
+    sums[rows[i].kind] = rows[i].sum;
   }
 
   // [first, last, flags, ...] -> flags by code point; spaces get `spaceBit` too
@@ -317,7 +333,7 @@ CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8
     for (key in C.map) v.map.set(+key, C.map[key]);
     for (key in C.order) v.order.set(+key, C.order[key]);
     v.eachPart = splitter(W.added, v.flags, 32);
-    return { kind: 'wordpiece', vocab: v };
+    return { kind: 'wordpiece', vocab: v, sums: sums };
   }
   if (D.spm && D.nfkc) {
     var S = D.spm, N = D.nfkc;
@@ -332,14 +348,14 @@ CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8
     v.map = new Map();
     for (key in N.map) v.map.set(key, N.map[key]);
     v.eachPart = splitter(S.added, v.flags, 4096);
-    return { kind: 'spm', vocab: v };
+    return { kind: 'spm', vocab: v, sums: sums };
   }
   plv8.elog(ERROR, "no tokenizer data for '" + mkey + "' in pgt_vocab; load it with: pg-transformers load " + mkey);
 $js$;
 
 -- These two are new in 0.4. Where the default privileges give PUBLIC no EXECUTE,
 -- an upgrade would leave roles that can run pgt_load without them, so give them
--- to everyone who has pgt_load.
+-- to everyone who has pgt_load. Where PUBLIC lost pgt_load, take them from PUBLIC.
 DO $$ DECLARE r record; BEGIN
   FOR r IN
     WITH rights AS (
@@ -354,6 +370,9 @@ DO $$ DECLARE r record; BEGIN
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', r.fn,
       CASE r.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END);
   END LOOP;
+  IF NOT has_function_privilege('public', 'pgt_load(text,text)', 'execute') THEN
+    REVOKE EXECUTE ON FUNCTION pgt_load_chunk(bytea, text), pgt_parse_vocab(text) FROM PUBLIC;
+  END IF;
 END $$;
 
 -- WordPiece (BERT), cased or uncased. Port of the HF BertNormalizer,
@@ -600,3 +619,19 @@ CREATE OR REPLACE FUNCTION pgt_bench_ids(mkey text, id_arrays text, reps int) RE
   for (var r = 0; r < reps; r++) for (var i = 0; i < arrs.length; i++) emb(mkey, arrs[i]);
   return Date.now() - t0;
 $js$;
+
+-- The functions find each other and the tables by name. Fix the schema they look
+-- in, so that they work under any search_path of the caller, and a caller cannot
+-- put temporary tables in front of the real ones.
+DO $$ DECLARE f regprocedure; BEGIN
+  FOR f IN SELECT oid FROM pg_proc
+           WHERE pronamespace = quote_ident(current_schema())::regnamespace
+             AND proname IN ('pgt_load', 'pgt_load_chunk', 'pgt_parse_vocab', 'pgt_tok_wordpiece', 'pgt_tok_spm',
+                        'pgt_tokenize', 'pgt_embed_ids', 'pgt_embed', 'pgt_bench_ids')
+  LOOP
+    EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
+    IF f::oid::text = ANY (string_to_array(current_setting('pgt.definer'), ' ')) THEN
+      EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER', f);
+    END IF;
+  END LOOP;
+END $$;

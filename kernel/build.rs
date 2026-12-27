@@ -48,6 +48,9 @@ fn main() {
     assert!(pooling == "cls" || pooling == "mean", "pooling must be 'cls' or 'mean'");
     let quant = m.get("quant").and_then(|v| v.as_str()).unwrap_or("");
     assert!(quant.is_empty() || quant == "int8", "quant must be 'int8' if set");
+    // the baseline int8 kernel works on blocks of 128 columns and drops the rest
+    assert!(quant.is_empty() || (h % 128 == 0 && i_ % 128 == 0),
+            "int8 models need hidden and intermediate to be multiples of 128");
 
     let cfg = format!(
         "pub const V: usize = {};\n\

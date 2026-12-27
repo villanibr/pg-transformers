@@ -1,6 +1,6 @@
 # Continuous integration
 
-## On every push and pull request
+## On every push to main and every pull request
 
 `.github/workflows/ci.yml` uses fixed versions: Rust from
 `rust-toolchain.toml` and Python packages from `.github/constraints.txt`. It
@@ -14,9 +14,14 @@ the test suite inside these databases:
 | 3.2.5 (V8 11.5) | 19 | x86 | relaxed SIMD | baseline |
 | 3.1.10 (V8 9.7) | 16 | x86 | baseline | baseline |
 | 3.2.5 (V8 11.5) | 17 | Arm | relaxed SIMD | relaxed SIMD |
+| 3.2.5 (V8 11.5) | 19 | Arm | relaxed SIMD | relaxed SIMD |
 
 `.github/scripts/check_database.py` fails the run when the PostgreSQL version,
 the plv8 version or the kernel that `pgt_load` picks is not the one in this table.
+
+`build-image` cancels a query in each new image before it moves the public tag.
+A pull request that changes `docker/` is tested with the images already
+published: run `build-image` on its branch first.
 
 The four models are `all-minilm` (uncased WordPiece, fp32), `all-minilm-int8`,
 `serafim-100m-int8` (cased WordPiece) and `multilingual-minilm-int8`

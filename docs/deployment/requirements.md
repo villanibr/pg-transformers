@@ -8,9 +8,10 @@ PostgreSQL has these, it runs, whoever hosts it:
    of ours is ever installed.
    On PostgreSQL 19, plv8 3.2.5 as released has a serious bug: once a session
    has called any plv8 function, cancelling a query in it (Ctrl+C,
-   `statement_timeout`) crashes the whole server. PostgreSQL 19 passes more
-   arguments to its signal handlers, and plv8 puts them back in a way that
-   loses them. Our `19-3.2.5` image has a fix,
+   `statement_timeout`) crashes the whole server on Arm. PostgreSQL 19 passes
+   more arguments to its signal handlers, and plv8 puts them back in a way
+   that loses them. On x86 our tests did not crash, but the handler still
+   reads invalid data. Our `19-3.2.5` image has a fix,
    [docker/plv8-pg19-signals.patch](../../docker/plv8-pg19-signals.patch).
    With another build of plv8, apply it or stay on PostgreSQL 18.
 2. **WebAssembly with SIMD** exposed by plv8's V8. True for every plv8 3.1+
@@ -39,7 +40,9 @@ PostgreSQL has these, it runs, whoever hosts it:
    small models, a few seconds for bge-m3), followed by a short self-test,
    and are cached in `globalThis`.
    Use a connection pooler (RDS Proxy, pgbouncer in session mode) so the
-   cache is reused.
+   cache is reused. The cache is per model key: if one database has two
+   installations in different schemas with different models under the same key,
+   do not use both in one session.
 
 Run `sql/probe.sql` (or `pg-transformers probe --dsn ...`) to check all of
 this in one shot. It prints PASS/FAIL per capability plus how much wasm

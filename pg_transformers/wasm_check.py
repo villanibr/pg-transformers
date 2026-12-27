@@ -26,7 +26,10 @@ def exports(wasm):
         if start + size > len(wasm):
             raise ValueError("truncated wasm binary")
         if section == 7:
-            return _export_section(wasm, start)
+            try:
+                return _export_section(wasm, start)
+            except IndexError:
+                raise ValueError("truncated wasm binary") from None
         pos = start + size
     return {}
 

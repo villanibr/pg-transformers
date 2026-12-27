@@ -45,6 +45,20 @@ jobs:
             PLV8_VERSION=v${{ env.PLV8 }}
           push: true
           tags: ${{ env.IMAGE }}:${{ matrix.pg }}-${{ env.PLV8 }}-${{ matrix.arch }}
+      # the tags people use move to the new image only after this passes
+      - name: a cancelled query leaves the server up
+        env:
+          TAG: ${{ matrix.pg }}-${{ env.PLV8 }}-${{ matrix.arch }}
+        run: |
+          docker run -d --name db -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE:$TAG"
+          timeout 60 sh -c 'until docker exec db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done'
+          docker exec db psql -h 127.0.0.1 -U postgres -c 'create extension plv8' \
+            -c 'do $$ plv8.elog(NOTICE, plv8.version) $$ language plv8' \
+            -c 'set statement_timeout = 100' -c 'select pg_sleep(5)' \
+            -c "do \$\$ plv8.execute('select pg_sleep(5)') \$\$ language plv8" \
+            -c "select 'still ' || 'connected'" 2>&1 | tee out.txt
+          test "$(grep -c 'canceling statement' out.txt)" = 2
+          grep -q 'still connected' out.txt
 
   merge:
     needs: build

@@ -6,7 +6,7 @@ FROM postgres:${PG}-bookworm
 ARG PLV8_VERSION=v3.2.5
 
 # plv8 3.2.5 on PostgreSQL 19: after any plv8 call, a cancelled query crashes the
-# whole server. The patch fixes that. 17 and 18 get plv8 as released.
+# whole server (seen on Arm). The patch fixes that. 17 and 18 get plv8 as released.
 COPY plv8-pg19-signals.patch /tmp/
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
