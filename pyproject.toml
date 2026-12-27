@@ -1,6 +1,6 @@
 [project]
 name = "pg-transformers"
-version = "0.3.3"
+version = "0.4.0"
 description = "Transformer sentence embeddings inside PostgreSQL: plv8 + WebAssembly, no native extensions"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -15,7 +15,7 @@ dependencies = [
 # transformers >= 5: older tokenizers keep a trailing space token on
 # whitespace-edge inputs, diverging from sentencepiece (and from this port)
 export = ["torch", "sentence-transformers", "transformers>=5", "sentencepiece"]
-test = ["pytest", "transformers", "sentencepiece"]
+test = ["pytest", "pytest-xdist", "transformers>=5", "sentencepiece"]
 
 [project.scripts]
 pg-transformers = "pg_transformers.cli:main"

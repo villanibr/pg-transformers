@@ -1,0 +1,7 @@
+# rustup reads this file and installs the toolchain on the first cargo call.
+# CI on push uses this pin; the weekly workflow overrides it with
+# RUSTUP_TOOLCHAIN to try the newest stable and beta.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+targets = ["wasm32-unknown-unknown"]

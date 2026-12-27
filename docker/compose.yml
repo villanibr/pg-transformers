@@ -2,14 +2,23 @@
 # multi-arch image from GHCR. To compile plv8 from source instead (the
 # Dockerfile is the recipe the image is built from), add the build override:
 #   docker compose -f docker/compose.yml -f docker/compose.build.yml up -d --build
+# PGT_PLV8_TAG picks another published image: 16-3.1.10 has the V8 9.7 of AWS
+# PostgreSQL 14-17 (pull only, it can no longer be built from source).
 services:
   db:
-    image: ghcr.io/exatodigital-legacy/postgres-plv8:17-3.2.4
+    image: ghcr.io/villanibr/postgres-plv8:${PGT_PLV8_TAG:-17-3.2.5}
     ports:
       - "5432:5432"
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
     shm_size: 1g
+    # over TCP, because the server that runs the init scripts only listens on
+    # the Unix socket: "up --wait" must not return before the real one is up
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
     # bge-m3 needs ~2.5GB free per session on top of shared buffers
     deploy:
       resources:

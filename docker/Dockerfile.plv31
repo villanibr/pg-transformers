@@ -1,5 +1,8 @@
 # PostgreSQL 16 + plv8 3.1.10 (V8 9.7) built from source, for the
-# "PG 14-17" benchmark rows. plv8 3.1.x builds V8 itself: needs wget,
+# "PG 14-17" benchmark rows. Kept as the record of how the published image
+# ghcr.io/villanibr/postgres-plv8:16-3.1.10 was made: it no longer builds,
+# because V8 removed the tag 9.7.37 that plv8 3.1.10 checks out (seen
+# 2026-12-27). Pull the image instead. plv8 3.1.x builds V8 itself: needs wget,
 # xz (LLVM 13 tarball), and bullseye's real libtinfo5 for the prebuilt
 # clang (a libtinfo6 symlink lacks the versioned NCURSES_TINFO symbols).
 FROM postgres:16-bookworm
