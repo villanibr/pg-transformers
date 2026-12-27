@@ -2,9 +2,12 @@
 
 Four checks:
   1. tokenizer: pgt_tokenize must equal HF ids exactly, every ref
-  2. numerics:  pgt_embed_ids on HF ids vs PyTorch embedding (cosine)
-  3. end-to-end: pgt_embed(text) vs PyTorch embedding (cosine)
+  2. numerics:  pgt_embed_ids on HF ids vs PyTorch embedding
+  3. end-to-end: pgt_embed(text) vs PyTorch embedding
   4. throughput: ms/doc on long refs, ms/query on short refs
+
+2 and 3 check the cosine (dot product over both norms) and, separately, that
+the vector has unit length: a plain dot product would mix the two up.
 
 Needs only psycopg + numpy + artifacts. refs_emb subsamples the embed loops
 for slow/big models (tokenizer parity always runs over ALL refs).
@@ -16,6 +19,8 @@ import numpy as np
 import psycopg
 
 from . import registry
+
+NORM_TOL = 1e-3  # same limit as pgt_embed_ids
 
 
 def verify(key, dsn=None, refs_emb=0, thru_long=20, thru_short=40, flavor=None):
@@ -42,16 +47,12 @@ def verify(key, dsn=None, refs_emb=0, thru_long=20, thru_short=40, flavor=None):
     print(f"tokenizer: {len(refs)-mism}/{len(refs)} exact id match")
 
     # 2. numeric parity (reference ids -> bypass tokenizer)
-    cs = _cosines(cur, key, "pgt_embed_ids", [(r["ids"], r["emb"]) for r in emb_refs])
-    ok &= cs.min() > thr
-    print(f"numerics: mean_cos={cs.mean():.6f} worst_cos={cs.min():.6f} "
-          f">{thr}={100*(cs>thr).mean():.1f}%")
+    ok &= _report("numerics", thr, *_compare(
+        cur, key, "pgt_embed_ids", [(r["ids"], r["emb"]) for r in emb_refs]))
 
     # 3. end-to-end parity (text -> tokenizer -> embed)
-    cs2 = _cosines(cur, key, "pgt_embed", [(r["text"], r["emb"]) for r in emb_refs])
-    ok &= cs2.min() > thr
-    print(f"end-to-end: mean_cos={cs2.mean():.6f} worst={cs2.min():.6f} "
-          f">{thr}={100*(cs2>thr).mean():.1f}%")
+    ok &= _report("end-to-end", thr, *_compare(
+        cur, key, "pgt_embed", [(r["text"], r["emb"]) for r in emb_refs]))
 
     # 4. throughput, reported the way the community reports embedders:
     #    tokens/s on documents at a stated length, latency in ms for queries.
@@ -79,10 +80,31 @@ def verify(key, dsn=None, refs_emb=0, thru_long=20, thru_short=40, flavor=None):
     return ok
 
 
-def _cosines(cur, key, fn, pairs):
-    cs = []
+def _compare(cur, key, fn, pairs):
+    """(cosines with the truth, norms) of the vectors fn returns."""
+    cs, norms = [], []
     for arg, truth in pairs:
         cur.execute(f"select {fn}(%s,%s)", (key, arg))
-        e = np.array(cur.fetchone()[0], dtype=np.float32)
-        cs.append(float(e @ np.array(truth, dtype=np.float32)))
-    return np.array(cs)
+        cos, norm = cosine_and_norm(cur.fetchone()[0], truth)
+        cs.append(cos)
+        norms.append(norm)
+    return np.array(cs), np.array(norms)
+
+
+def cosine_and_norm(vec, truth):
+    e, t = np.array(vec, dtype=np.float64), np.array(truth, dtype=np.float64)
+    if e.shape != t.shape:
+        raise ValueError(f"embedding has {e.size} dimensions, the reference has {t.size}")
+    norm = float(np.linalg.norm(e))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return float(e @ t / (norm * np.linalg.norm(t))), norm
+
+
+def _report(name, thr, cs, norms):
+    """Print one line; True when every cosine and norm is good (NaN is not)."""
+    off = np.abs(norms - 1)
+    ok = bool((cs >= thr).all() and (off < NORM_TOL).all())
+    print(f"{name}: mean_cos={cs.mean():.6f} worst_cos={cs.min():.6f} "
+          f">={thr}: {100*(cs >= thr).mean():.1f}%, worst |norm-1|={off.max():.1e}"
+          + ("" if ok else "  FAIL"))
+    return ok

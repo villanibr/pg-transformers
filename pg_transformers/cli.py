@@ -23,11 +23,17 @@ def main(argv=None):
     pe = sub.add_parser("export", help="HF model -> artifacts/")
     pe.add_argument("keys", nargs="+", help=keys_help)
 
-    pl = sub.add_parser("load", help="artifacts -> database")
+    pl = sub.add_parser("load", help="artifacts -> database",
+                        description="Load models in one transaction: all of them or none. "
+                                    "If anything fails, the database stays as it was.")
     pl.add_argument("keys", nargs="+", help=keys_help)
     pl.add_argument("--dsn", default=None)
     pl.add_argument("--skip-weights", action="store_true",
-                    help="weights already in DB; refresh wasm/meta/vocab only")
+                    help="weights already in DB; check them against the artifacts "
+                         "and refresh wasm/meta/vocab only")
+    pl.add_argument("--allow-stale-models", action="store_true",
+                    help="load even if the database holds other models in an older "
+                         "format; those stop working until you load them again")
 
     pv = sub.add_parser("verify", help="in-DB parity vs exported ground truth")
     pv.add_argument("keys", nargs="+", help=keys_help)
@@ -49,9 +55,12 @@ def main(argv=None):
         for k in a.keys:
             export(k)
     elif a.cmd == "load":
-        from .load import load
-        for k in a.keys:
-            load(k, dsn=a.dsn, skip_weights=a.skip_weights)
+        from .load import LoadError, load
+        try:
+            load(a.keys, dsn=a.dsn, skip_weights=a.skip_weights,
+                 allow_stale_models=a.allow_stale_models)
+        except LoadError as e:
+            sys.exit(f"load failed, the database was not changed: {e}")
     elif a.cmd == "verify":
         from .verify import verify
         ok = all([verify(k, dsn=a.dsn, refs_emb=a.refs_emb, thru_long=a.thru_long,

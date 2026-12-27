@@ -1,56 +1,256 @@
 """Load exported artifacts into a PostgreSQL database.
 
-Creates the pgt_* tables/functions (sql/pg_transformers.sql), upserts the
-model's wasm + meta + weight chunks + tokenizer data, then calls pgt_load()
-once as a smoke test. Needs only psycopg + the artifacts (no ML deps).
+Creates or replaces the pgt_* tables and functions (sql/pg_transformers.sql),
+stores each model's wasm, meta, weight chunks and tokenizer data, and runs
+pgt_load() on it, which includes the model's self-test. Needs only psycopg and
+the artifacts (no ML deps).
+
+What a load guarantees:
+
+- The artifacts are checked before the database is touched.
+- Everything happens in ONE transaction, for all the models of the command. If
+  any step fails, the database keeps the functions and models it had. The price
+  is disk space: old and new rows exist side by side until the commit, and
+  vacuum frees the old ones later.
+- Before the commit, the sha256 of every stored chunk is compared with the
+  artifact, also with skip_weights, where the weights are the ones already
+  stored.
+
+The SQL functions are shared by all models of a database, and the current ones
+refuse models stored in an older format. So a load that would leave such models
+behind stops and lists them, unless the same command upgrades them too or
+allow_stale_models is set. With that flag they stay stored, but every call on
+them is an error until they are loaded again.
+
+A session that already loaded a model keeps that copy until it reconnects or
+calls pgt_load(key), which sees that the stored model changed.
 """
+import hashlib
 import json
 import os
+import unicodedata
 
 import psycopg
 
-from . import registry
+from . import registry, wasm_check
 
+FORMAT = 2                # meta.format written by export; pgt_load checks it too
 CHUNK = 32 * 1024 * 1024  # bytea chunk size; pgt_load streams these via cursor
+SELFTEST_MAX_IDS = 32     # the self-test runs in every session, so keep it short
 
 
-def load(key, dsn=None, skip_weights=False):
-    art = registry.artifacts_dir()
-    meta = json.load(open(os.path.join(art, f"{key}_meta.json")))
-    wasm = open(os.path.join(art, f"{key}.wasm"), "rb").read()
-    relaxed_path = os.path.join(art, f"{key}.relaxed.wasm")
-    wasm_relaxed = open(relaxed_path, "rb").read() if os.path.exists(relaxed_path) else None
+class LoadError(Exception):
+    """The load was refused; nothing in the database changed."""
 
-    conn = psycopg.connect(dsn or registry.default_dsn(), autocommit=True)
-    cur = conn.cursor()
-    cur.execute(open(registry.sql_path(), encoding="utf-8").read())
 
-    cur.execute("delete from pgt_model where key=%s", (key,))
-    cur.execute("delete from pgt_vocab where key=%s", (key,))
-    cur.execute("insert into pgt_model values (%s,%s,%s,%s)",
-                (key, wasm, json.dumps(meta), wasm_relaxed))
+def load(keys, dsn=None, skip_weights=False, allow_stale_models=False):
+    keys = [keys] if isinstance(keys, str) else list(dict.fromkeys(keys))
+    models = [_Artifacts(k) for k in keys]
+    # leaving the block commits; an exception rolls everything back
+    with psycopg.connect(dsn or registry.default_dsn()) as conn, conn.cursor() as cur:
+        # two loads at once would fail on each other's function replacements
+        cur.execute("select pg_advisory_xact_lock(hashtext('pg-transformers load'))")
+        with open(registry.sql_path(), encoding="utf-8") as f:
+            cur.execute(f.read())
+        _check_stale(cur, keys, allow_stale_models)
+        for m in models:
+            _store(cur, m, skip_weights)
+            _check_stored(cur, m)
+            try:
+                cur.execute("select pgt_load(%s)", (m.key,))
+            except psycopg.Error as e:
+                raise LoadError(f"{m.key}: {e.diag.message_primary or e}") from e
+            print(cur.fetchone()[0])
+            # one copy at a time: big models would add up in this backend
+            cur.execute("do $$ globalThis.__pgt2 = {}; $$ language plv8")
 
-    if not skip_weights:
-        cur.execute("delete from pgt_rest where key=%s", (key,))
-        cur.execute("delete from pgt_word where key=%s", (key,))
-        for table, fname in (("pgt_rest", f"{key}_rest.bin"), ("pgt_word", f"{key}_word.bin")):
-            data = open(os.path.join(art, fname), "rb").read()
-            for i in range(0, len(data), CHUNK):
-                cur.execute(f"insert into {table} values (%s,%s,%s)",
-                            (key, i // CHUNK, data[i:i + CHUNK]))
-            print(f"  {table}: {len(data)/1e6:.0f}MB in {(len(data)+CHUNK-1)//CHUNK} chunks")
 
+def selftest(refs, maxn, pos_offset=0):
+    """Pick the self-test texts from the reference list: one plain text, one
+    with decomposed accents (base letter + combining mark) and, for XLM-R
+    position numbering, one that spells out "<pad>": kernels built before 0.4
+    number the tokens after it wrongly, and no other text shows it."""
+    short = [r for r in refs if 5 < len(r["ids"]) <= min(SELFTEST_MAX_IDS, maxn - 1)]
+
+    def richest(rs):  # more distinct tokens cover more of the word table
+        return max(rs, key=lambda r: len(set(r["ids"])))
+
+    def decomposed(r):
+        t = r["text"]
+        return any(map(unicodedata.combining, t)) and unicodedata.normalize("NFC", t) != t
+
+    pad = [r for r in short if "<pad>" in r["text"]]
+    marks = [r for r in short if decomposed(r) and r not in pad]
+    plain = [r for r in short if not decomposed(r) and r not in pad]
+    needed = [("plain words", plain), ("decomposed accents", marks)]
+    if pos_offset:
+        needed.append(('a literal "<pad>"', pad))
+    for what, found in needed:
+        if not found:
+            raise LoadError(f"no short reference text with {what} for the self-test; "
+                            "export the model again")
+    return [{k: richest(found)[k] for k in ("text", "ids", "emb")} for _, found in needed]
+
+
+class _Artifacts:
+    """One exported model, checked, with the sha256 of everything to store."""
+
+    def __init__(self, key):
+        self.key = key
+        art = registry.artifacts_dir()
+        self.path = lambda name: os.path.join(art, name)
+        try:
+            self.meta = json.loads(self._read(f"{key}_meta.json"))
+            self._check_meta()
+            self.wasm = self._wasm(f"{key}.wasm")
+            relaxed = f"{key}.relaxed.wasm"
+            self.wasm_relaxed = (self._wasm(relaxed)
+                                 if os.path.exists(self.path(relaxed)) else None)
+            self.vocab = {kind: self._read(name) for kind, name in vocab_files(key, self.meta)}
+            for data in self.vocab.values():
+                json.loads(data)
+            self.weights = {"pgt_rest": self.path(f"{key}_rest.bin"),
+                            "pgt_word": self.path(f"{key}_word.bin")}
+            self._check_sizes()
+            refs = json.loads(self._read(f"{key}_refs.json"))
+            self.chunks = {t: _file_hashes(p) for t, p in self.weights.items()}
+        except FileNotFoundError as e:
+            raise LoadError(f"{key}: missing artifact {e.filename}; run kernel/build.sh "
+                            f"{key} and pg-transformers export {key}") from e
+        except ValueError as e:  # includes broken JSON and UTF-8
+            raise LoadError(f"{key}: broken artifact: {e}") from e
+        self.meta["selftest"] = selftest(refs, self.meta["maxn"], self.meta["pos_offset"])
+        self.meta["min_cosine"] = float(registry.model(key).get("min_cosine", 0.999))
+        self.meta["digest"] = self._digest()
+
+    def _read(self, name, mode="r"):
+        with open(self.path(name), mode, encoding=None if "b" in mode else "utf-8") as f:
+            return f.read()
+
+    def _wasm(self, name):
+        data = self._read(name, "rb")
+        lost = wasm_check.missing(data)
+        if lost:
+            raise ValueError(f"{name} does not export {', '.join(lost)}; "
+                             f"build it again with kernel/build.sh")
+        return data
+
+    def _check_meta(self):
+        if self.meta.get("format") != FORMAT:
+            raise LoadError(
+                f"{self.key}: the artifacts are in format {self.meta.get('format', 1)}, this "
+                f"version needs format {FORMAT}; run pg-transformers export {self.key} again")
+        lost = [k for k in ("V", "H", "maxn", "pos_offset", "tokenizer", "word_bytes", "rest_bytes", "qw_bytes")
+                if k not in self.meta]
+        if lost:
+            raise ValueError(f"meta.json has no {', '.join(lost)}")
+
+    def _check_sizes(self):
+        want = {"pgt_word": self.meta["word_bytes"],
+                "pgt_rest": self.meta["rest_bytes"] + self.meta["qw_bytes"]}
+        for table, path in self.weights.items():
+            size = os.path.getsize(path)
+            if size != want[table]:
+                raise ValueError(f"{path} has {size} bytes, meta.json says {want[table]}")
+
+    def _digest(self):
+        """Changes when anything stored for the model changes, so pgt_load can
+        tell a cached copy from the stored one."""
+        parts = [json.dumps(self.meta, sort_keys=True), _sha(self.wasm),
+                 _sha(self.wasm_relaxed), sorted((k, _sha(v)) for k, v in self.vocab.items()),
+                 self.chunks]
+        return _sha(json.dumps(parts, sort_keys=True))
+
+
+def vocab_files(key, meta):
+    """(pgt_vocab.kind, artifact file) for each tokenizer data file."""
     if meta["tokenizer"] == "spm":
-        for kind, fname in (("spm", f"{key}_spm.json"), ("nfkc", f"{key}_nfkc.json")):
-            data = open(os.path.join(art, fname), encoding="utf-8").read()
-            cur.execute("insert into pgt_vocab values (%s,%s,%s)", (key, kind, data))
-    else:
-        wp = open(os.path.join(art, f"{key}_wordpiece.json"), encoding="utf-8").read()
-        cur.execute("insert into pgt_vocab values (%s,'wordpiece',%s)", (key, wp))
-        if meta.get("do_lower_case"):
-            fold = open(os.path.join(art, "foldmap.json"), encoding="utf-8").read()
-            cur.execute("insert into pgt_vocab values (%s,'fold',%s)", (key, fold))
+        return [("spm", f"{key}_spm.json"), ("nfkc", f"{key}_nfkc.json")]
+    files = [("wordpiece", f"{key}_wordpiece.json")]
+    if meta.get("do_lower_case"):
+        files.append(("fold", "foldmap.json"))
+    return files
 
-    cur.execute("select pgt_load(%s)", (key,))
-    print(cur.fetchone()[0])
-    conn.close()
+
+def _check_stale(cur, keys, allow):
+    cur.execute("select key from pgt_model where key <> all(%s) "
+                "and coalesce(meta->>'format', '1') <> %s order by key", (keys, str(FORMAT)))
+    stale = [r[0] for r in cur.fetchall()]
+    if not stale:
+        return
+    names = " ".join(stale)
+    if not allow:
+        raise LoadError(
+            f"this database also holds models in an older format, which would stop working: "
+            f"{names}. Export them again and load everything in one command (pg-transformers "
+            f"load {' '.join(keys)} {names}), or pass --allow-stale-models")
+    print(f"  warning: these models stop working until you load them again: {names}")
+
+
+def _store(cur, m, skip_weights):
+    cur.execute("delete from pgt_model where key=%s", (m.key,))
+    cur.execute("insert into pgt_model (key, wasm, meta, wasm_relaxed) values (%s,%b,%s,%b)",
+                (m.key, m.wasm, json.dumps(m.meta), m.wasm_relaxed))
+    cur.execute("delete from pgt_vocab where key=%s", (m.key,))
+    for kind, data in m.vocab.items():
+        cur.execute("insert into pgt_vocab (key, kind, data) values (%s,%s,%s)",
+                    (m.key, kind, data))
+    if skip_weights:
+        return
+    for table, path in m.weights.items():
+        cur.execute(f"delete from {table} where key=%s", (m.key,))
+        with open(path, "rb") as f:
+            count = 0
+            while data := f.read(CHUNK):
+                cur.execute(f"insert into {table} (key, idx, chunk) values (%s,%s,%b)",
+                            (m.key, count, data))
+                count += 1
+        print(f"  {table}: {os.path.getsize(path)/1e6:.0f}MB in {count} chunks")
+
+
+def _check_stored(cur, m):
+    """Compare what the database holds with the artifacts, chunk by chunk."""
+    cur.execute("select sha256(wasm), sha256(wasm_relaxed) from pgt_model where key=%s", (m.key,))
+    bad = [name for name, got, want in zip(("wasm", "relaxed wasm"), cur.fetchone(),
+                                           (m.wasm, m.wasm_relaxed)) if _hex(got) != _sha(want)]
+    cur.execute("select kind, sha256(convert_to(data, 'UTF8')) from pgt_vocab where key=%s",
+                (m.key,))
+    if {k: _hex(h) for k, h in cur.fetchall()} != {k: _sha(v) for k, v in m.vocab.items()}:
+        bad.append("tokenizer data")
+    for table, path in m.weights.items():
+        cur.execute(f"select octet_length(chunk), sha256(chunk) from {table} "
+                    f"where key=%s order by idx", (m.key,))
+        stored = [(size, _hex(h)) for size, h in cur.fetchall()]
+        if stored == m.chunks[table]:
+            continue
+        # weights stored earlier may be cut at other sizes; hash the file the same way
+        sizes = [size for size, _ in stored]
+        if sum(sizes) != os.path.getsize(path) or _file_hashes(path, sizes) != stored:
+            bad.append(table)
+    if bad:
+        raise LoadError(f"{m.key}: the stored {', '.join(bad)} differ from the artifacts"
+                        + ("; load without --skip-weights" if {*bad} & {*m.weights} else ""))
+
+
+def _file_hashes(path, sizes=None):
+    """[(bytes, sha256)] of consecutive pieces, CHUNK bytes each by default."""
+    out = []
+    with open(path, "rb") as f:
+        if sizes is None:
+            while data := f.read(CHUNK):
+                out.append((len(data), _sha(data)))
+        else:
+            for size in sizes:
+                data = f.read(size)
+                out.append((len(data), _sha(data)))
+    return out
+
+
+def _sha(data):
+    if data is None:
+        return None
+    return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()
+
+
+def _hex(digest):
+    return None if digest is None else bytes(digest).hex()
