@@ -41,7 +41,8 @@ select key, position('__heap_base'::bytea in wasm) > 0 as kernel_ok,
 from pgt_model order by key;
 ```
 
-Before 0.3 there is no `wasm_relaxed` column; leave that line out. An empty
+Before 0.3 there is no `wasm_relaxed` column; leave out that line and the comma
+before it. An empty
 `relaxed_kernel_ok` means that no such kernel is stored.
 
 `false` means that the stored kernel lacks the symbol. Releases up to 0.3.3
@@ -79,7 +80,9 @@ that, pass `--skip-weights`: it keeps the stored weights if they are identical
 to the exported ones, and stops with an error if not.
 
 0.4 adds two functions that `pgt_load` calls, `pgt_parse_vocab` and
-`pgt_load_chunk`. `load` lets every role that can run `pgt_load` run them too.
+`pgt_load_chunk`. `load` lets every role that can run `pgt_load` run them too,
+and the functions that the self-test uses: `pgt_tok_wordpiece`, `pgt_tok_spm`
+and `pgt_embed_ids`.
 Functions that you made `SECURITY DEFINER` stay so. Each function now has a
 fixed `search_path`, which replaces one that you set.
 
@@ -108,15 +111,14 @@ Recompute **all** stored embeddings of a model if any of these is true:
 - the check in step 1 returned `false`;
 - you do not know which Rust version built the kernels that computed them;
 - it is an int8 model, and release 0.3.0 ran it on an x86 server with plv8
-  3.2 or later. V8 compiled that kernel wrongly there, and the first calls of
-  each session could return wrong embeddings;
+  3.2 or later, or a later release did because you called `pgt_load` with the
+  flavor `relaxed`. V8 compiled that kernel wrongly there, and the first calls
+  of each session could return wrong embeddings;
 - the weights changed. `export` downloads the current version of the model
   from HuggingFace. If `load --skip-weights` succeeds, the weights are still the
   ones you had.
 
-If you know that all of those kernels were built by Rust older than 1.97, or
-from a version of this repository that already exported `__heap_base`, only
-the texts whose token ids changed need it. Compare with the table saved in
+If none of them is true, only the texts whose token ids changed need it. Compare with the table saved in
 step 1:
 
 ```sql

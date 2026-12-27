@@ -281,7 +281,7 @@ def _file_hashes(path, sizes=None):
     read of the file. The pieces have CHUNK bytes by default."""
     out, whole = [], hashlib.sha256()
     with open(path, "rb") as f:
-        for size in sizes or iter(lambda: CHUNK, None):
+        for size in iter(lambda: CHUNK, None) if sizes is None else sizes:
             data = f.read(size)
             if sizes is None and not data:
                 break

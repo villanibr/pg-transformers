@@ -193,7 +193,7 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
 
     // left behind only if V8 was stopped in the middle of an earlier load,
     // which skips the finally blocks below
-    delete cache[mkey + '#candidate'];
+    Object.getOwnPropertySymbols(cache).forEach(function (s) { delete cache[s]; });
     delete globalThis.__pgt2_sink;
 
     // Releases before 0.4 kept their models in globalThis.__pgt, which nothing
@@ -215,8 +215,9 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
   var use = loaded.flavor, kind = loaded.kind;
 
   // Self-test under a temporary key, through the same functions that serve
-  // queries. The model is published under its own key only if it passes.
-  var candidate = mkey + '#candidate';
+  // queries. The model is published under its own key only if it passes. The
+  // temporary key is a Symbol, so no text that SQL passes can reach the model.
+  var candidate = Symbol(mkey);
   cache[candidate] = loaded;
   try {
     var tokenize = plv8.find_function(kind === 'spm' ? 'pgt_tok_spm' : 'pgt_tok_wordpiece');
@@ -352,28 +353,6 @@ CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8
   }
   plv8.elog(ERROR, "no tokenizer data for '" + mkey + "' in pgt_vocab; load it with: pg-transformers load " + mkey);
 $js$;
-
--- These two are new in 0.4. Where the default privileges give PUBLIC no EXECUTE,
--- an upgrade would leave roles that can run pgt_load without them, so give them
--- to everyone who has pgt_load. Where PUBLIC lost pgt_load, take them from PUBLIC.
-DO $$ DECLARE r record; BEGIN
-  FOR r IN
-    WITH rights AS (
-      SELECT p.oid::regprocedure AS fn, a.grantee
-      FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-      WHERE a.privilege_type = 'EXECUTE')
-    SELECT n.fn, l.grantee
-    FROM rights l, unnest(ARRAY['pgt_load_chunk(bytea,text)', 'pgt_parse_vocab(text)']::regprocedure[]) n(fn)
-    WHERE l.fn = 'pgt_load(text,text)'::regprocedure
-    EXCEPT SELECT fn, grantee FROM rights
-  LOOP
-    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', r.fn,
-      CASE r.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END);
-  END LOOP;
-  IF NOT has_function_privilege('public', 'pgt_load(text,text)', 'execute') THEN
-    REVOKE EXECUTE ON FUNCTION pgt_load_chunk(bytea, text), pgt_parse_vocab(text) FROM PUBLIC;
-  END IF;
-END $$;
 
 -- WordPiece (BERT), cased or uncased. Port of the HF BertNormalizer,
 -- BertPreTokenizer and WordPiece model. Returns int[] ids.
@@ -592,7 +571,7 @@ CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] 
   var m = globalThis.__pgt2[mkey], ex = m.ex, H = ex.hidden(), V = m.meta.V, max = ex.max_tokens();
   if (!ids || ids.length === 0) plv8.elog(ERROR, 'pgt_embed_ids: the id array is NULL or empty');
   var n = ids.length;
-  if (n > max) plv8.elog(ERROR, 'pgt_embed_ids: ' + n + " ids, but '" + mkey + "' takes at most " + max);
+  if (n > max) plv8.elog(ERROR, 'pgt_embed_ids: ' + n + " ids, but '" + m.meta.key + "' takes at most " + max);
   for (var i = 0; i < n; i++)
     if (!Number.isInteger(ids[i]) || ids[i] < 0 || ids[i] >= V)
       plv8.elog(ERROR, 'pgt_embed_ids: id ' + ids[i] + ' at position ' + (i + 1) + " is not in 0.." + (V - 1));
@@ -601,7 +580,7 @@ CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] 
   var out = Array.from(new Float32Array(ex.memory.buffer, ex.out_ptr(), H)), sq = 0;
   for (var d = 0; d < H; d++) sq += out[d] * out[d];
   if (!(Math.abs(Math.sqrt(sq) - 1) < 1e-3))   // also true for NaN and infinity
-    plv8.elog(ERROR, "pgt_embed_ids: '" + mkey + "' gave a vector of length " + Math.sqrt(sq) +
+    plv8.elog(ERROR, "pgt_embed_ids: '" + m.meta.key + "' gave a vector of length " + Math.sqrt(sq) +
       ' instead of 1; the kernel or the weights are wrong');
   return out;
 $js$;
@@ -620,14 +599,36 @@ CREATE OR REPLACE FUNCTION pgt_bench_ids(mkey text, id_arrays text, reps int) RE
   return Date.now() - t0;
 $js$;
 
+-- pgt_load calls these since 0.4, and the first two are new. Give them to every
+-- role that has pgt_load, or an upgrade could take the models away from a role
+-- with few rights. Where PUBLIC lost pgt_load, take the new ones from PUBLIC.
+DO $$ DECLARE r record; BEGIN
+  FOR r IN
+    WITH rights AS (
+      SELECT p.oid::regprocedure AS fn, a.grantee
+      FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+      WHERE a.privilege_type = 'EXECUTE')
+    SELECT n.fn, l.grantee
+    FROM rights l, unnest(ARRAY['pgt_load_chunk(bytea,text)', 'pgt_parse_vocab(text)',
+      'pgt_tok_wordpiece(text,text)', 'pgt_tok_spm(text,text)', 'pgt_embed_ids(text,int[])']::regprocedure[]) n(fn)
+    WHERE l.fn = 'pgt_load(text,text)'::regprocedure
+    EXCEPT SELECT fn, grantee FROM rights
+  LOOP
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', r.fn,
+      CASE r.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END);
+  END LOOP;
+  IF NOT has_function_privilege('public', 'pgt_load(text,text)', 'execute') THEN
+    REVOKE EXECUTE ON FUNCTION pgt_load_chunk(bytea, text), pgt_parse_vocab(text) FROM PUBLIC;
+  END IF;
+END $$;
+
 -- The functions find each other and the tables by name. Fix the schema they look
 -- in, so that they work under any search_path of the caller, and a caller cannot
 -- put temporary tables in front of the real ones.
 DO $$ DECLARE f regprocedure; BEGIN
-  FOR f IN SELECT oid FROM pg_proc
-           WHERE pronamespace = quote_ident(current_schema())::regnamespace
-             AND proname IN ('pgt_load', 'pgt_load_chunk', 'pgt_parse_vocab', 'pgt_tok_wordpiece', 'pgt_tok_spm',
-                        'pgt_tokenize', 'pgt_embed_ids', 'pgt_embed', 'pgt_bench_ids')
+  FOREACH f IN ARRAY ARRAY['pgt_load(text,text)', 'pgt_load_chunk(bytea,text)', 'pgt_parse_vocab(text)',
+    'pgt_tok_wordpiece(text,text)', 'pgt_tok_spm(text,text)', 'pgt_tokenize(text,text)',
+    'pgt_embed_ids(text,int[])', 'pgt_embed(text,text)', 'pgt_bench_ids(text,text,int)']::regprocedure[]
   LOOP
     EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
     IF f::oid::text = ANY (string_to_array(current_setting('pgt.definer'), ' ')) THEN

@@ -299,8 +299,8 @@ so sessions live long.
 Export and load every installed model again, in one `load` command, then
 reconnect your sessions. Models stored by older releases are refused until you
 do. Some stored embeddings have to be recomputed: all of them unless you know
-that the old kernels were good, and then only the ones whose token ids
-changed. [docs/upgrading.md](docs/upgrading.md) has the steps and the
+that the old kernels were good and the weights did not change, and then only
+the ones whose token ids changed. [docs/upgrading.md](docs/upgrading.md) has the steps and the
 queries that find them.
 
 ## How it works

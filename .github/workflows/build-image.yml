@@ -16,6 +16,11 @@ permissions:
   contents: read
   packages: write
 
+# one run at a time: two would write the same tags, and one could publish an
+# image that only the other one tested
+concurrency:
+  group: build-image
+
 env:
   IMAGE: ghcr.io/villanibr/postgres-plv8
   PLV8: 3.2.5

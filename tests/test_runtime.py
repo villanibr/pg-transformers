@@ -538,6 +538,65 @@ def test_security_definer_survives_an_upgrade(empty_db):
         _admin(f"drop role {role}")
 
 
+@pytest.mark.parametrize("entry", ["pgt_embed_ids(text,int[])", "pgt_tokenize(text,text)"])
+def test_role_with_few_functions_survives_an_upgrade(empty_db, entry):
+    """0.3.3 let a role embed ids without the tokenizers, and the other way round."""
+    install_old(empty_db)
+    tokenizer = "pgt_tok_spm" if registry.model(KEY)["tokenizer"] == "spm" else "pgt_tok_wordpiece"
+    ref, role = refs()[0], "pgt_test_" + uuid.uuid4().hex[:12]
+    _admin(f"create role {role}")
+
+    def use():
+        with session(empty_db) as c:
+            c.execute(f"set role {role}")
+            if "embed" in entry:
+                vec = one(c, "select pgt_embed_ids(%s, %s)", KEY, ref["ids"])
+                assert cosine_and_norm(vec, ref["emb"])[0] > 0.99
+            else:
+                assert one(c, "select pgt_tokenize(%s, %s)", KEY, ref["text"]) == ref["ids"]
+    try:
+        with session(empty_db) as c:
+            c.execute(f"""revoke execute on all functions in schema public from public;
+                grant execute on function pgt_load(text,text), {entry} to {role};
+                grant select on pgt_model, pgt_rest, pgt_word, pgt_vocab to {role}""")
+            if "tokenize" in entry:
+                c.execute(f"grant execute on function {tokenizer}(text,text) to {role}")
+        use()
+        load(KEY, dsn=empty_db)
+        use()
+        with session(empty_db) as c:
+            c.execute(f"drop owned by {role}")
+    finally:
+        _admin(f"drop role {role}")
+
+
+def test_upgrade_leaves_other_functions_alone(empty_db):
+    """An application's own pgt_embed(text) keeps its settings."""
+    install_old(empty_db)
+    with session(empty_db) as c:
+        c.execute("create function pgt_embed(t text) returns text language sql set work_mem = '8MB' as 'select t'")
+    load(KEY, dsn=empty_db)
+    with session(empty_db) as c:
+        assert one(c, "select proconfig from pg_proc where oid = 'pgt_embed(text)'::regprocedure") == ["work_mem=8MB"]
+
+
+def test_model_in_self_test_is_out_of_reach(db):
+    """A cancel can stop pgt_load before it removes the model it was testing."""
+    with session(db) as c:
+        c.execute("""create function pg_temp.leave() returns text language plv8 as $$
+            var cache = globalThis.__pgt2; cache[Symbol('x')] = { left: 1 };
+            return Object.getOwnPropertySymbols(cache).length $$;
+            create function pg_temp.left_over() returns int language plv8 as $$
+            return Object.getOwnPropertySymbols(globalThis.__pgt2).length $$""")
+        assert_good(c)
+        assert one(c, "select pg_temp.left_over()") == 0
+        assert "Symbol(mkey)" in one(c, "select prosrc from pg_proc where proname = 'pgt_load'")
+        c.execute("select pg_temp.leave()")
+        c.execute("update pgt_model set meta = meta || '{\"digest\": \"new\"}' where key = %s", (KEY,))
+        assert one(c, "select pgt_load(%s)", KEY).startswith("loaded")
+        assert one(c, "select pg_temp.left_over()") == 0
+
+
 @pytest.mark.parametrize("path", ["''", "pg_catalog", "pg_temp, public"])
 def test_search_path_of_the_caller_does_not_matter(db, path):
     with session(db) as c:
@@ -743,6 +802,17 @@ def test_file_changed_during_the_load(db, art, monkeypatch):
         _damage_file(art, "word.bin", 5_000_000)
         store(*args)
     monkeypatch.setattr(loader, "_store", change_then_store)
+    with pytest.raises(LoadError, match="pgt_word differ from the artifacts"):
+        load(KEY, dsn=db)
+
+
+def test_file_emptied_during_the_load(db, art, monkeypatch):
+    store = loader._store
+
+    def empty_then_store(*args):
+        os.truncate(art / f"{KEY}_word.bin", 0)
+        store(*args)
+    monkeypatch.setattr(loader, "_store", empty_then_store)
     with pytest.raises(LoadError, match="pgt_word differ from the artifacts"):
         load(KEY, dsn=db)
 
