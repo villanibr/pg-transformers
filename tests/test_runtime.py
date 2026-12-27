@@ -542,6 +542,9 @@ def test_security_definer_survives_an_upgrade(empty_db):
 def test_role_with_few_functions_survives_an_upgrade(empty_db, entry):
     """0.3.3 let a role embed ids without the tokenizers, and the other way round."""
     install_old(empty_db)
+    with session(empty_db) as c:
+        rights = "select has_function_privilege('public', 'pgt_embed_ids(text,int[])', 'execute')"
+        assert one(c, rights)
     tokenizer = "pgt_tok_spm" if registry.model(KEY)["tokenizer"] == "spm" else "pgt_tok_wordpiece"
     ref, role = refs()[0], "pgt_test_" + uuid.uuid4().hex[:12]
     _admin(f"create role {role}")
@@ -565,6 +568,10 @@ def test_role_with_few_functions_survives_an_upgrade(empty_db, entry):
         load(KEY, dsn=empty_db)
         use()
         with session(empty_db) as c:
+            assert not one(c, rights)
+            others = [f for f in ("pgt_embed_ids(text,int[])", f"{tokenizer}(text,text)", "pgt_tokenize(text,text)")
+                      if one(c, "select has_function_privilege(%s, %s, 'execute')", role, f)]
+            assert others == ([entry] if "embed" in entry else [f"{tokenizer}(text,text)", entry])
             c.execute(f"drop owned by {role}")
     finally:
         _admin(f"drop role {role}")
@@ -575,9 +582,13 @@ def test_upgrade_leaves_other_functions_alone(empty_db):
     install_old(empty_db)
     with session(empty_db) as c:
         c.execute("create function pgt_embed(t text) returns text language sql set work_mem = '8MB' as 'select t'")
+        # names that the package looks up
+        for name in ("pgt_parse_vocab", "pgt_tok_wordpiece", "pgt_tok_spm", "pgt_tokenize", "pgt_embed_ids"):
+            c.execute(f"create function {name}(j jsonb) returns jsonb language sql as 'select j'")
     load(KEY, dsn=empty_db)
     with session(empty_db) as c:
         assert one(c, "select proconfig from pg_proc where oid = 'pgt_embed(text)'::regprocedure") == ["work_mem=8MB"]
+        assert_good(c)
 
 
 def test_model_in_self_test_is_out_of_reach(db):

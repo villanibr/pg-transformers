@@ -163,7 +163,7 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
     ex.set_word_base(wordBase);
     ex.prep();  // int8 kernels precompute weight row sums
 
-    var parsed = plv8.find_function('pgt_parse_vocab')(mkey);
+    var parsed = plv8.find_function('pgt_parse_vocab(text)')(mkey);
     for (var k in sums.vocab) check('tokenizer data', parsed.sums[k], sums.vocab[k]);
     check('tokenizer data', Object.keys(parsed.sums).length, Object.keys(sums.vocab).length);
     return { ex: ex, meta: meta, vocab: parsed.vocab, kind: parsed.kind, flavor: use,
@@ -214,14 +214,19 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
   }
   var use = loaded.flavor, kind = loaded.kind;
 
-  // Self-test under a temporary key, through the same functions that serve
-  // queries. The model is published under its own key only if it passes. The
+  // Self-test under a temporary key, with the code of the functions that serve
+  // queries. It is compiled from their source because find_function wants EXECUTE
+  // on them, and a role may have pgt_load without having all of them. The model is published under its own key only if it passes. The
   // temporary key is a Symbol, so no text that SQL passes can reach the model.
   var candidate = Symbol(mkey);
   cache[candidate] = loaded;
   try {
-    var tokenize = plv8.find_function(kind === 'spm' ? 'pgt_tok_spm' : 'pgt_tok_wordpiece');
-    var embedIds = plv8.find_function('pgt_embed_ids');
+    var body = function (signature) {
+      return plv8.execute("select prosrc from pg_proc where oid = $1::regprocedure", [signature])[0].prosrc;
+    };
+    var tokenize = new Function('mkey', 'input',
+      body(kind === 'spm' ? 'pgt_tok_spm(text,text)' : 'pgt_tok_wordpiece(text,text)'));
+    var embedIds = new Function('mkey', 'ids', body('pgt_embed_ids(text,int[])'));
     for (var t = 0; t < tests.length; t++) {
       var want = tests[t], label = "self-test of '" + mkey + "' (" + use + ') failed on text ' + (t + 1) + ': ';
       var got = tokenize(candidate, want.text);
@@ -560,7 +565,7 @@ CREATE OR REPLACE FUNCTION pgt_tokenize(mkey text, input text) RETURNS int[] LAN
   if (input === null || input === undefined) plv8.elog(ERROR, 'pgt_tokenize: the text is NULL');
   if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
   var kind = globalThis.__pgt2[mkey].kind;
-  var fn = kind === 'spm' ? 'pgt_tok_spm' : 'pgt_tok_wordpiece';
+  var fn = kind === 'spm' ? 'pgt_tok_spm(text,text)' : 'pgt_tok_wordpiece(text,text)';
   return plv8.find_function(fn)(mkey, input);
 $js$;
 
@@ -586,22 +591,22 @@ CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] 
 $js$;
 
 CREATE OR REPLACE FUNCTION pgt_embed(mkey text, input text) RETURNS float4[] LANGUAGE plv8 AS $js$
-  var ids = plv8.find_function("pgt_tokenize")(mkey, input);
-  return plv8.find_function("pgt_embed_ids")(mkey, ids);
+  var ids = plv8.find_function("pgt_tokenize(text,text)")(mkey, input);
+  return plv8.find_function("pgt_embed_ids(text,int[])")(mkey, ids);
 $js$;
 
 -- throughput helper: embed each id-array `reps` times (skips tokenization)
 CREATE OR REPLACE FUNCTION pgt_bench_ids(mkey text, id_arrays text, reps int) RETURNS float8 LANGUAGE plv8 AS $js$
   if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
-  var arrs = JSON.parse(id_arrays), emb = plv8.find_function("pgt_embed_ids");
+  var arrs = JSON.parse(id_arrays), emb = plv8.find_function("pgt_embed_ids(text,int[])");
   var t0 = Date.now();
   for (var r = 0; r < reps; r++) for (var i = 0; i < arrs.length; i++) emb(mkey, arrs[i]);
   return Date.now() - t0;
 $js$;
 
--- pgt_load calls these since 0.4, and the first two are new. Give them to every
--- role that has pgt_load, or an upgrade could take the models away from a role
--- with few rights. Where PUBLIC lost pgt_load, take the new ones from PUBLIC.
+-- pgt_load calls these two, which are new in 0.4. Give them to every role that
+-- has pgt_load, or an upgrade would take the models away from it where the default
+-- privileges give PUBLIC nothing. Where PUBLIC lost pgt_load, take them from PUBLIC.
 DO $$ DECLARE r record; BEGIN
   FOR r IN
     WITH rights AS (
@@ -609,8 +614,7 @@ DO $$ DECLARE r record; BEGIN
       FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
       WHERE a.privilege_type = 'EXECUTE')
     SELECT n.fn, l.grantee
-    FROM rights l, unnest(ARRAY['pgt_load_chunk(bytea,text)', 'pgt_parse_vocab(text)',
-      'pgt_tok_wordpiece(text,text)', 'pgt_tok_spm(text,text)', 'pgt_embed_ids(text,int[])']::regprocedure[]) n(fn)
+    FROM rights l, unnest(ARRAY['pgt_load_chunk(bytea,text)', 'pgt_parse_vocab(text)']::regprocedure[]) n(fn)
     WHERE l.fn = 'pgt_load(text,text)'::regprocedure
     EXCEPT SELECT fn, grantee FROM rights
   LOOP

@@ -16,8 +16,8 @@ permissions:
   contents: read
   packages: write
 
-# one run at a time: two would write the same tags, and one could publish an
-# image that only the other one tested
+# one run at a time, so that the public tags end up with the newest image. The
+# tags with a run id keep a run from publishing what another one built.
 concurrency:
   group: build-image
 
@@ -49,11 +49,11 @@ jobs:
             PG=${{ matrix.pg }}
             PLV8_VERSION=v${{ env.PLV8 }}
           push: true
-          tags: ${{ env.IMAGE }}:${{ matrix.pg }}-${{ env.PLV8 }}-${{ matrix.arch }}
+          tags: ${{ env.IMAGE }}:${{ matrix.pg }}-${{ env.PLV8 }}-${{ matrix.arch }}-${{ github.run_id }}
       # the tags people use move to the new image only after this passes
       - name: a cancelled query leaves the server up
         env:
-          TAG: ${{ matrix.pg }}-${{ env.PLV8 }}-${{ matrix.arch }}
+          TAG: ${{ matrix.pg }}-${{ env.PLV8 }}-${{ matrix.arch }}-${{ github.run_id }}
         run: |
           docker run -d --name db -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE:$TAG"
           timeout 60 sh -c 'until docker exec db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done'
@@ -84,4 +84,4 @@ jobs:
           tags=(-t "$IMAGE:$PG-$PLV8" -t "$IMAGE:$PG")
           if [ "$PG" = 17 ]; then tags+=(-t "$IMAGE:latest"); fi
           docker buildx imagetools create "${tags[@]}" \
-            "$IMAGE:$PG-$PLV8-amd64" "$IMAGE:$PG-$PLV8-arm64"
+            "$IMAGE:$PG-$PLV8-amd64-$GITHUB_RUN_ID" "$IMAGE:$PG-$PLV8-arm64-$GITHUB_RUN_ID"

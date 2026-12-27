@@ -80,9 +80,7 @@ that, pass `--skip-weights`: it keeps the stored weights if they are identical
 to the exported ones, and stops with an error if not.
 
 0.4 adds two functions that `pgt_load` calls, `pgt_parse_vocab` and
-`pgt_load_chunk`. `load` lets every role that can run `pgt_load` run them too,
-and the functions that the self-test uses: `pgt_tok_wordpiece`, `pgt_tok_spm`
-and `pgt_embed_ids`.
+`pgt_load_chunk`. `load` lets every role that can run `pgt_load` run them too.
 Functions that you made `SECURITY DEFINER` stay so. Each function now has a
 fixed `search_path`, which replaces one that you set.
 
@@ -108,8 +106,10 @@ installed: an open session keeps the copy it has until it reconnects or calls
 
 Recompute **all** stored embeddings of a model if any of these is true:
 
-- the check in step 1 returned `false`;
-- you do not know which Rust version built the kernels that computed them;
+- you do not know that **every** kernel that ever computed some of them exported
+  `__heap_base`. Kernels built by Rust older than 1.97 did, and so did those
+  from versions of this repository that ask the linker for it. The check in
+  step 1 covers only the kernels stored now, not earlier ones;
 - it is an int8 model, and release 0.3.0 ran it on an x86 server with plv8
   3.2 or later, or a later release did because you called `pgt_load` with the
   flavor `relaxed`. V8 compiled that kernel wrongly there, and the first calls
@@ -118,8 +118,8 @@ Recompute **all** stored embeddings of a model if any of these is true:
   from HuggingFace. If `load --skip-weights` succeeds, the weights are still the
   ones you had.
 
-If none of them is true, only the texts whose token ids changed need it. Compare with the table saved in
-step 1:
+If none of them is true, only the texts whose token ids changed need it.
+Compare with the table saved in step 1:
 
 ```sql
 select d.id
@@ -129,8 +129,7 @@ where d.body is not null
 ```
 
 The query also lists rows added since you saved the ids. If you did not save
-them, recompute everything. Drop
-`docs_tokens_before` when you are done.
+them, recompute everything. Drop `docs_tokens_before` when you are done.
 
 For `bge-m3` and `bge-m3-int8`, recompute also what you embedded by calling
 `pgt_embed_ids` with arrays that contain id 1 (`<pad>`): older kernels numbered
