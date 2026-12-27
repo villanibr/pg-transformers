@@ -57,14 +57,14 @@ All six registered models are ported and verified end to end in-DB:
 
 | Key | Base model | Params | Dim | Languages | License | Tokenizer parity | Cosine vs PyTorch |
 |---|---|---|---|---|---|---|---|
-| `all-minilm` | [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | 22M | 384 | English | Apache-2.0 | exact (76/76) | 1.000000 |
-| `serafim-100m` | [serafim-100m-ir](https://huggingface.co/PORTULAN/serafim-100m-portuguese-pt-sentence-encoder-ir) | 100M | 768 | Portuguese | MIT | exact (76/76) | 1.000000 |
-| `multilingual-minilm` | [paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) | 118M | 384 | 50+ | Apache-2.0 | exact (76/76) | 1.000000 |
-| `multilingual-e5-small` | [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) | 118M | 384 | 94 | MIT | exact (76/76) | 1.000000 |
-| `serafim-335m` | [serafim-335m-ir](https://huggingface.co/PORTULAN/serafim-335m-portuguese-pt-sentence-encoder-ir) | 335M | 1024 | Portuguese | MIT | exact (76/76) | 1.000000 |
-| `bge-m3` | [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) | 568M | 1024 | 100+ | MIT | exact (76/76) | 1.000000 |
+| `all-minilm` | [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | 22M | 384 | English | Apache-2.0 | exact (86/86) | 1.000000 |
+| `serafim-100m` | [serafim-100m-ir](https://huggingface.co/PORTULAN/serafim-100m-portuguese-pt-sentence-encoder-ir) | 100M | 768 | Portuguese | MIT | exact (86/86) | 1.000000 |
+| `multilingual-minilm` | [paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) | 118M | 384 | 50+ | Apache-2.0 | exact (86/86) | 1.000000 |
+| `multilingual-e5-small` | [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) | 118M | 384 | 94 | MIT | exact (86/86) | 1.000000 |
+| `serafim-335m` | [serafim-335m-ir](https://huggingface.co/PORTULAN/serafim-335m-portuguese-pt-sentence-encoder-ir) | 335M | 1024 | Portuguese | MIT | exact (86/86) | 1.000000 |
+| `bge-m3` | [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) | 568M | 1024 | 100+ | MIT | exact (86/86) | 1.000000 |
 
-Measured with v0.3.3 on PostgreSQL 17 + plv8 3.2.4 with the full test suite (`pytest
+Measured with 0.4.0 on PostgreSQL 17 + plv8 3.2.4 (Arm) with the full test suite (`pytest
 tests/`): exact token-id match on every reference text, end-to-end cosine
 against [sentence-transformers](https://sbert.net) output (worst case
 0.999999), and the
