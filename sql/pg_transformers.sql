@@ -7,7 +7,8 @@
 --     feature (V8 11.4+, e.g. plv8 3.2.x) and falls back to wasm otherwise.
 --   pgt_rest(key, idx, chunk bytea)   -- positions+layers, ordered
 --   pgt_word(key, idx, chunk bytea)   -- word-embedding table, ordered
---   pgt_vocab(key, kind text, data text)  -- kind: 'wordpiece'|'spm'|'fold'|'nfkc'
+--   pgt_vocab(key, kind text, data text)  -- kind: 'wordpiece'|'spm'|'nfkc',
+--                                         JSON made by pg_transformers/tokenizer_data.py
 -- Load a model into the session with pgt_load(key); embed with pgt_embed(key, text).
 
 CREATE EXTENSION IF NOT EXISTS plv8;
@@ -23,8 +24,8 @@ ALTER TABLE pgt_model ADD COLUMN IF NOT EXISTS wasm_relaxed bytea;
 DROP FUNCTION IF EXISTS pgt_load(text);
 
 CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS text LANGUAGE plv8 AS $js$
-  globalThis.__pgt = globalThis.__pgt || {};
-  var cached = globalThis.__pgt[mkey];
+  globalThis.__pgt2 = globalThis.__pgt2 || {};
+  var cached = globalThis.__pgt2[mkey];
   if (cached && (!flavor || cached.flavor === flavor))
     return 'already loaded (' + cached.flavor + ')';
   var t0 = Date.now();
@@ -104,153 +105,317 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
   ex.set_word_base(wordBase);
   if (ex.prep) ex.prep();  // int8 kernels precompute weight row sums
 
-  var vrows = plv8.execute("select kind, data from pgt_vocab where key=$1", [mkey]);
-  var vocab = {}, kind = null;
-  for (var i = 0; i < vrows.length; i++) {
-    if (vrows[i].kind === 'wordpiece') { vocab.wp = JSON.parse(vrows[i].data); kind = 'wordpiece'; }
-    else if (vrows[i].kind === 'spm') { vocab.spm = JSON.parse(vrows[i].data); kind = 'spm'; }
-    else if (vrows[i].kind === 'fold') { vocab.fold = JSON.parse(vrows[i].data); }
-    else if (vrows[i].kind === 'nfkc') { vocab.nfkc = JSON.parse(vrows[i].data); }
-  }
-  globalThis.__pgt[mkey] = { ex: ex, meta: meta, vocab: vocab, kind: kind, flavor: use };
+  var parsed = plv8.find_function('pgt_parse_vocab')(mkey);
+  var vocab = parsed.vocab, kind = parsed.kind;
+  globalThis.__pgt2[mkey] = { ex: ex, meta: meta, vocab: vocab, kind: kind, flavor: use };
   return 'loaded ' + mkey + ' (' + kind + ', ' + (wordBytes + restBytes + qwBytes) +
          ' weight bytes, ' + (use === 'relaxed' ? 'relaxed-simd' : 'simd128') +
          ') in ' + (Date.now() - t0) + 'ms';
 $js$;
 
--- WordPiece (BERT), cased or uncased per meta. Returns int[] ids.
-CREATE OR REPLACE FUNCTION pgt_tok_wordpiece(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
-  var m = globalThis.__pgt[mkey], V = m.vocab.wp, meta = m.meta;
-  var vocab = V.vocab, fold = m.vocab.fold || {};
-  var lower = !!meta.do_lower_case;
+-- Internal: reads a model's pgt_vocab rows and builds the lookup tables the
+-- tokenizers use. Call it from plv8 through find_function; it returns
+-- { kind, vocab } as JavaScript objects, which SQL cannot show.
+--
+-- The data comes from pg_transformers/tokenizer_data.py and maps.py, which
+-- measure it from the HuggingFace tokenizers library. The tokenizers below must
+-- use nothing else for character properties: plv8's reduced ICU has no working
+-- String.normalize, non-ASCII toLowerCase or Unicode regex classes.
+CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8 AS $js$
+  var rows = plv8.execute("select kind, data from pgt_vocab where key=$1", [mkey]), D = {};
+  for (var i = 0; i < rows.length; i++) {
+    var d = JSON.parse(rows[i].data);
+    if (d.format !== 2)
+      plv8.elog(ERROR, "the tokenizer data of '" + mkey + "' (" + rows[i].kind + ') has format ' +
+        (d.format || 1) + ', these functions need format 2; export and load it again: ' +
+        'pg-transformers export ' + mkey + ' && pg-transformers load ' + mkey);
+    D[rows[i].kind] = d;
+  }
 
-  function cp(c){return c.codePointAt(0);}
-  // HF _is_whitespace: \t\n\r, space, and Unicode category Zs (full list)
-  function isWs(c){return c===32||c===9||c===10||c===13||c===0xA0||c===0x1680||(c>=0x2000&&c<=0x200A)||c===0x202F||c===0x205F||c===0x3000;}
-  // HF _is_control: categories Cc and Cf (except \t\n\r); Cf ranges = Unicode 15.1
-  function isCf(c){
-    return c===0xAD||(c>=0x600&&c<=0x605)||c===0x61C||c===0x6DD||c===0x70F
-      ||(c>=0x890&&c<=0x891)||c===0x8E2||c===0x180E||(c>=0x200B&&c<=0x200F)
-      ||(c>=0x202A&&c<=0x202E)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x206F)
-      ||c===0xFEFF||(c>=0xFFF9&&c<=0xFFFB)||c===0x110BD||c===0x110CD
-      ||(c>=0x13430&&c<=0x1343F)||(c>=0x1BCA0&&c<=0x1BCA3)||(c>=0x1D173&&c<=0x1D17A)
-      ||c===0xE0001||(c>=0xE0020&&c<=0xE007F);
+  // [first, last, flags, ...] -> flags by code point; spaces get `spaceBit` too
+  function flagTable(ranges, spaces, spaceBit) {
+    var f = new Uint16Array(0x110000);
+    for (var i = 0; i < ranges.length; i += 3) f.fill(ranges[i + 2], ranges[i], ranges[i + 1] + 1);
+    for (i = 0; i < spaces.length; i++) f[spaces[i]] |= spaceBit;
+    return f;
   }
-  function isCtl(c){if(c===9||c===10||c===13)return false;return c<32||(c>=0x7F&&c<=0x9F)||isCf(c);}
-  function isPunct(c){
-    if((c>=33&&c<=47)||(c>=58&&c<=64)||(c>=91&&c<=96)||(c>=123&&c<=126))return true;
-    if(c===0xA1||c===0xA7||c===0xAB||c===0xB6||c===0xB7||c===0xBB||c===0xBF)return true;
-    if(c>=0x2010&&c<=0x2027)return true; if(c>=0x2030&&c<=0x205E)return true;
-    if((c>=0x3001&&c<=0x3011)||(c>=0x3014&&c<=0x301F)||c===0x30FB)return true;
-    if((c>=0xFF01&&c<=0xFF0F)||(c>=0xFF1A&&c<=0xFF20))return true;
-    return false;
-  }
-  function isCJK(c){return (c>=0x4E00&&c<=0x9FFF)||(c>=0x3400&&c<=0x4DBF)||(c>=0xF900&&c<=0xFAFF);}
-
-  var buf='';
-  for (var ch of input){var c=cp(ch);
-    if(c===0||c===0xFFFD||isCtl(c))continue;
-    if(isWs(c)){buf+=' ';continue;}
-    buf += isCJK(c) ? (' '+ch+' ') : ch;
-  }
-  if (lower) {
-    var lo=buf.toLowerCase(), f='';
-    for (var ch of lo){var c=cp(ch),r=fold[c];f+=(r!==undefined)?r:ch;}
-    buf=f;
-  }
-  var words=buf.split(/ +/).filter(Boolean), toks=[];
-  for (var w=0; w<words.length; w++){var cur='';
-    for (var ch of words[w]){ if(isPunct(cp(ch))){if(cur)toks.push(cur);toks.push(ch);cur='';} else cur+=ch; }
-    if(cur)toks.push(cur);
-  }
-  var MAX=meta.maxn, ids=[V.cls];
-  for (var t=0; t<toks.length && ids.length<MAX-1; t++){
-    var word=toks[t]; if(word.length>100){ids.push(V.unk);continue;}
-    var start=0, sub=[], bad=false;
-    while(start<word.length){
-      var end=word.length, id=-1;
-      while(start<end){var s=(start>0?'##':'')+word.slice(start,end);
-        if(Object.prototype.hasOwnProperty.call(vocab,s)){id=vocab[s];break;} end--;}
-      if(id<0){bad=true;break;} sub.push(id); start=end;
+  function pieceIds(pieces, out) {
+    var ids = new Map(), longest = 0;
+    for (var i = 0; i < pieces.length; i++) {
+      if (pieces[i] === null) continue;
+      ids.set(pieces[i], i);
+      if (pieces[i].length > longest) longest = pieces[i].length;
     }
-    if(bad)ids.push(V.unk); else for(var j=0;j<sub.length&&ids.length<MAX-1;j++)ids.push(sub[j]);
+    out.ids = ids; out.longest = longest;   // longest in UTF-16 units
   }
+  // Added tokens ("[SEP]", "<s>") written in the text become their id. They are
+  // searched in the raw text, leftmost first and the longest on a tie; lstrip
+  // and rstrip make a token swallow the spaces next to it.
+  // eachPart calls text(part) and token(id) in order; text() returning true
+  // means enough tokens were made, and stops it.
+  function splitter(added, flags, spaceBit) {
+    return function eachPart(input, text, token) {
+      var next = added.map(function () { return -1; }), pos = 0, n = input.length;
+      for (;;) {
+        var hit = -1;
+        for (var i = 0; i < added.length; i++) {
+          if (next[i] < pos) {
+            next[i] = input.indexOf(added[i].content, pos);
+            if (next[i] < 0) next[i] = Infinity;
+          }
+          if (next[i] === Infinity) continue;
+          if (hit < 0 || next[i] < next[hit] || (next[i] === next[hit] &&
+              added[i].content.length > added[hit].content.length)) hit = i;
+        }
+        if (hit < 0) { if (pos < n) text(pos ? input.slice(pos) : input); return; }
+        var a = added[hit], start = next[hit], stop = start + a.content.length;
+        // every space character is a single UTF-16 unit
+        if (a.lstrip) while (start > pos && flags[input.charCodeAt(start - 1)] & spaceBit) start--;
+        if (a.rstrip) while (stop < n && flags[input.charCodeAt(stop)] & spaceBit) stop++;
+        if (start > pos && text(input.slice(pos, start))) return;
+        if (token(a.id)) return;
+        pos = stop;
+      }
+    };
+  }
+
+  var v = {}, key, m;
+  if (D.wordpiece) {
+    var W = D.wordpiece, C = W.chars;
+    pieceIds(W.pieces, v);
+    v.cls = W.cls; v.sep = W.sep; v.unk = W.unk; v.prefix = W.prefix; v.maxChars = W.max_chars;
+    v.flags = flagTable(C.flags, W.space, 32);
+    v.map = new Map(); v.order = new Map(); v.hangul = C.hangul;
+    for (key in C.map) v.map.set(+key, C.map[key]);
+    for (key in C.order) v.order.set(+key, C.order[key]);
+    v.eachPart = splitter(W.added, v.flags, 32);
+    return { kind: 'wordpiece', vocab: v };
+  }
+  if (D.spm && D.nfkc) {
+    var S = D.spm, N = D.nfkc;
+    pieceIds(S.pieces, v);
+    v.scores = Float64Array.from(S.scores);
+    m = Infinity;
+    for (i = 0; i < v.scores.length; i++) if (v.scores[i] < m) m = v.scores[i];
+    v.unkScore = m - 10;
+    v.unk = S.unk_id; v.cls = S.cls_id; v.sep = S.sep_id;
+    v.flags = flagTable(N.graphemes.flags, N.space, 4096);
+    v.linkerAlone = N.graphemes.linker_alone;
+    v.map = new Map();
+    for (key in N.map) v.map.set(key, N.map[key]);
+    v.eachPart = splitter(S.added, v.flags, 4096);
+    return { kind: 'spm', vocab: v };
+  }
+  plv8.elog(ERROR, "no tokenizer data for '" + mkey + "' in pgt_vocab; load it with: pg-transformers load " + mkey);
+$js$;
+
+-- WordPiece (BERT), cased or uncased. Port of the HF BertNormalizer,
+-- BertPreTokenizer and WordPiece model. Returns int[] ids.
+CREATE OR REPLACE FUNCTION pgt_tok_wordpiece(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
+  var m = globalThis.__pgt2[mkey], V = m.vocab, MAX = m.meta.maxn - 1;   // room for [SEP]
+  var flags = V.flags, map = V.map, order = V.order, sorts = order.size > 0;
+  // same numbers as in pg_transformers/maps.py
+  var SPACE = 1, DROP = 2, PAD = 4, PUNCT = 8, BARRIER = 16;
+  var ids = [V.cls];
+  var cur = '', curLen = 0;      // current word, and its length in code points
+  var run = [];                  // surviving accents waiting for canonical order
+
+  function word(w, len) {
+    if (ids.length >= MAX) return;
+    if (len > V.maxChars) { ids.push(V.unk); return; }
+    var first = ids.length, start = 0, n = w.length;
+    while (start < n) {
+      var end = Math.min(n, start + V.longest), id;
+      for (; end > start; end--) {
+        id = V.ids.get(start ? V.prefix + w.slice(start, end) : w.slice(0, end));
+        if (id !== undefined) break;
+      }
+      if (end === start) { ids.length = first; ids.push(V.unk); return; }
+      ids.push(id);
+      start = end;
+    }
+  }
+  function endWord() { if (curLen) { word(cur, curLen); cur = ''; curLen = 0; } }
+  function emit(c) {
+    var f = flags[c];
+    if (f & SPACE) endWord();
+    else if (f & PUNCT) { endWord(); word(String.fromCodePoint(c), 1); }
+    else { cur += String.fromCodePoint(c); curLen++; }
+  }
+  function flushRun() {
+    for (var i = 0; i < run.length; i++) emit(run[i].c);
+    run = [];
+  }
+  function put(c) {
+    if (!sorts) { emit(c); return; }
+    var k = order.get(c);
+    if (k === undefined) { if (run.length) flushRun(); emit(c); return; }
+    var i = run.length;
+    while (i > 0 && run[i - 1].k > k) i--;
+    run.splice(i, 0, { k: k, c: c });
+  }
+  function text(s) {
+    for (var i = 0; i < s.length && ids.length < MAX; i++) {
+      var c = s.codePointAt(i);
+      if (c > 0xFFFF) i++;
+      var f = flags[c];
+      if (f & DROP) continue;
+      if (f & (SPACE | PAD | BARRIER)) {
+        if (run.length) flushRun();
+        if (f & BARRIER) continue;
+        endWord();
+        if (f & SPACE) continue;
+      }
+      if (V.hangul && c >= 0xAC00 && c <= 0xD7A3) {
+        var h = c - 0xAC00, t = h % 28;
+        put(0x1100 + Math.floor(h / 588));
+        put(0x1161 + Math.floor(h % 588 / 28));
+        if (t) put(0x11A7 + t);
+      } else {
+        var r = map.get(c);
+        if (r === undefined) put(c);
+        else for (var j = 0; j < r.length; j++) {
+          var rc = r.codePointAt(j);
+          if (rc > 0xFFFF) j++;
+          put(rc);
+        }
+      }
+      if (f & PAD) { if (run.length) flushRun(); endWord(); }
+    }
+    if (run.length) flushRun();
+    endWord();
+    return ids.length >= MAX;
+  }
+  V.eachPart(input, text, function (id) { ids.push(id); return ids.length >= MAX; });
+  if (ids.length > MAX) ids.length = MAX;
   ids.push(V.sep);
   return ids;
 $js$;
 
--- sentencepiece unigram (XLM-R). Viterbi best segmentation over normalized text.
+-- sentencepiece unigram (XLM-R). Port of what the HF fast tokenizer does, which
+-- is not what sentencepiece itself does: Precompiled normalizer on grapheme
+-- clusters, WhitespaceSplit, Metaspace, then Viterbi on each word.
 CREATE OR REPLACE FUNCTION pgt_tok_spm(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
-  var m = globalThis.__pgt[mkey], S = m.vocab.spm, meta = m.meta;
-  var score = S.score, off = S.fairseq_offset;   // piece -> unigram score; hf_id = spm_id+off
-  var pieceId = S.piece_id;                       // piece -> spm_id
-  var MARK = String.fromCharCode(0x2581);         // sentencepiece space marker (▁)
-  var MAX_PIECE = 32;                             // probe bound; longest XLM-R piece is 16 chars
-  var nfkc = m.vocab.nfkc || {};
-  // nmt_nfkc normalization WITHOUT regex/String.normalize (both broken in
-  // plv8's reduced ICU): per-codepoint map precomputed from the model's own
-  // sentencepiece normalizer, then drop control/U+FFFD, collapse whitespace
-  // runs, add dummy prefix, space->U+2581.
-  function isWsCp(c){return c===32||c===9||c===10||c===13||c===0xA0||(c>=0x2000&&c<=0x200A)||c===0x3000;}
-  var s = MARK, prevSpace = true;
-  function push(ch) {
-    var c = ch.codePointAt(0);
-    if (c === 0xFFFD || (c < 32 && c !== 9 && c !== 10 && c !== 13)) return;
-    if (isWsCp(c)) { if (!prevSpace) { s += MARK; prevSpace = true; } return; }
-    s += ch; prevSpace = false;
+  var m = globalThis.__pgt2[mkey], V = m.vocab, MAX = m.meta.maxn - 1;   // room for </s>
+  var flags = V.flags, map = V.map, pieces = V.ids, scores = V.scores;
+  // same numbers as in pg_transformers/maps.py; SPACE is added by pgt_parse_vocab
+  var JOINS = 1, EXTEND = 2, INCB_EXTEND = 4, LINKER = 8, CONSONANT = 16, PICTO = 32,
+      PREPEND = 64, CONTROL = 128, HANGUL = 0x700, SPACE = 4096;
+  var L = 0x100, VO = 0x200, T = 0x300, LV = 0x400, LVT = 0x500;
+  var MARK = '\u2581', MARK_CODE = 0x2581;       // sentencepiece space marker
+  var ids = [V.cls];
+  var cur = '';                                  // current word, with its MARK
+  var best = [], back = [], backId = [];
+
+  // best segmentation of one word (Viterbi over UTF-16 offsets)
+  function endWord() {
+    var s = cur, n = s.length;
+    cur = '';
+    if (!n || ids.length >= MAX) return;
+    for (var i = 0; i <= n; i++) { back[i] = -1; best[i] = 0; }
+    for (i = 0; i < n; ) {
+      var u = s.charCodeAt(i), step = u >= 0xD800 && u < 0xDC00 ? 2 : 1, single = false;
+      var stop = Math.min(n, i + V.longest), base = best[i], id, sc;
+      for (var j = i + 1; j <= stop; j++) {
+        id = pieces.get(s.slice(i, j));
+        if (id === undefined) continue;
+        sc = base + scores[id];
+        if (back[j] < 0 || sc > best[j]) { best[j] = sc; back[j] = i; backId[j] = id; }
+        if (j === i + step) single = true;
+      }
+      if (!single) {                             // unknown character
+        j = i + step; sc = base + V.unkScore;
+        if (back[j] < 0 || sc > best[j]) { best[j] = sc; back[j] = i; backId[j] = V.unk; }
+      }
+      i += step;
+    }
+    var out = [];
+    for (i = n; i > 0; i = back[i])              // a run of unknowns is one id
+      if (backId[i] !== V.unk || out[out.length - 1] !== V.unk) out.push(backId[i]);
+    for (i = out.length - 1; i >= 0 && ids.length < MAX; i--) ids.push(out[i]);
   }
-  for (var ch of input) {
-    var rep = nfkc[ch.codePointAt(0)];         // 1->many possible (½ -> "1/2")
-    if (rep === undefined) push(ch);
-    else for (var rc of rep) push(rc);
+  // normalized text -> words: split at spaces, every word starts with MARK, and
+  // a MARK in the text starts a word too. Spaces and MARK are single units.
+  function push(s) {
+    for (var i = 0; i < s.length; i++) {
+      var u = s.charCodeAt(i);
+      if (flags[u] & SPACE) endWord();
+      else if (u === MARK_CODE) { endWord(); cur = MARK; }
+      else cur = (cur || MARK) + s[i];
+    }
   }
-  // nmt_nfkc trims trailing whitespace: drop the trailing space marker
-  if (s.length > 1 && s.charCodeAt(s.length - 1) === 0x2581) s = s.slice(0, -1);
-  if (s === MARK) return [S.cls_id, S.sep_id];   // empty/whitespace-only input
-  var n = s.length;
-  var NEG = -1e18;
-  var best = new Float64Array(n + 1).fill(NEG); best[0] = 0;
-  var back = new Int32Array(n + 1).fill(-1);     // best segmentation: start of last piece
-  var backId = new Int32Array(n + 1).fill(0);    // ...and that piece's spm_id (-1 = unk char)
-  var UNKSC = S.min_score - 10.0;                // below every real piece: unk is last resort
-  for (var i = 0; i < n; i++) {
-    if (best[i] === NEG) continue;
-    var maxsub = Math.min(n, i + MAX_PIECE);
-    for (var j = i + 1; j <= maxsub; j++) {
-      var piece = s.slice(i, j);
-      var sc = score[piece];
-      if (sc !== undefined) {
-        var v = best[i] + sc;
-        if (v > best[j]) { best[j] = v; back[j] = i; backId[j] = pieceId[piece]; }
+  function pushChar(ch) {
+    var r = map.get(ch);
+    push(r === undefined ? ch : r);
+  }
+  function utf8Length(c) { return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; }
+
+  function text(s) {
+    var n = s.length, i = 0;
+    var picto = 0;       // 1 after a pictograph and extenders, 2 after a ZWJ behind them
+    var linked = 0;      // GB9c: 1 after a consonant, 2 when a linker followed
+    function see(c, f) { // context that rules GB9c and GB11 look back at
+      picto = f & PICTO ? 1 : picto === 1 && f & EXTEND ? 1 : picto === 1 && c === 0x200D ? 2 : 0;
+      if (f & LINKER) linked = linked || V.linkerAlone ? 2 : 0;
+      else if (f & CONSONANT) linked = 1;
+      else if (!(f & INCB_EXTEND)) linked = 0;
+    }
+    function joined(p, pf, c, f) {   // is there no cluster boundary between p and c?
+      if (p === 13 && c === 10) return true;
+      if ((pf | f) & CONTROL) return false;
+      var a = pf & HANGUL, b = f & HANGUL;
+      if (a && b && ((a === L && b !== T) || ((a === LV || a === VO) && (b === VO || b === T)) ||
+                     ((a === LVT || a === T) && b === T))) return true;
+      if (f & JOINS || pf & PREPEND) return true;
+      if (f & CONSONANT) return linked === 2;
+      return !!(f & PICTO) && picto === 2;
+    }
+    while (i < n && ids.length < MAX) {
+      var c = s.codePointAt(i), f = flags[c], start = i, chars = 1, bytes = utf8Length(c);
+      see(c, f);
+      i += c > 0xFFFF ? 2 : 1;
+      var first = i;
+      while (i < n) {
+        var d = s.codePointAt(i), g = flags[d];
+        if (!joined(c, f, d, g)) break;
+        see(d, g);
+        chars++; bytes += utf8Length(d);
+        i += d > 0xFFFF ? 2 : 1;
+        c = d; f = g;
+      }
+      if (chars === 1) { pushChar(s.slice(start, i)); continue; }
+      // a cluster of up to 5 bytes: the shortest entry that starts it replaces
+      // ALL of it. Otherwise each character is looked up alone.
+      var r = undefined, k;
+      if (bytes < 6) for (k = first; ; k += s.codePointAt(k) > 0xFFFF ? 2 : 1) {
+        r = map.get(s.slice(start, k));
+        if (r !== undefined || k >= i) break;
+      }
+      if (r !== undefined) { push(r); continue; }
+      for (k = start; k < i; ) {
+        var w = s.codePointAt(k) > 0xFFFF ? 2 : 1;
+        pushChar(s.slice(k, k + w));
+        k += w;
       }
     }
-    // single-char unknown fallback so we never dead-end
-    var v1 = best[i] + UNKSC;
-    if (v1 > best[i + 1]) { best[i + 1] = v1; back[i + 1] = i; backId[i + 1] = -1; }
+    endWord();
+    return ids.length >= MAX;
   }
-  // backtrack
-  var out = [], pos = n;
-  while (pos > 0) { out.push(backId[pos]); pos = back[pos]; }
-  out.reverse();
-  var ids = [S.cls_id];
-  var MAX = meta.maxn;
-  for (var k = 0; k < out.length && ids.length < MAX - 1; k++) {
-    ids.push(out[k] < 0 ? S.unk_id : out[k] + off);
-  }
-  ids.push(S.sep_id);
+  V.eachPart(input, text, function (id) { ids.push(id); return ids.length >= MAX; });
+  ids.push(V.sep);
   return ids;
 $js$;
 
 CREATE OR REPLACE FUNCTION pgt_tokenize(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
-  if (!globalThis.__pgt || !globalThis.__pgt[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
-  var kind = globalThis.__pgt[mkey].kind;
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
+  var kind = globalThis.__pgt2[mkey].kind;
   var fn = kind === 'spm' ? 'pgt_tok_spm' : 'pgt_tok_wordpiece';
   return plv8.find_function(fn)(mkey, input);
 $js$;
 
 CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] LANGUAGE plv8 AS $js$
-  if (!globalThis.__pgt || !globalThis.__pgt[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
-  var ex = globalThis.__pgt[mkey].ex, H = ex.hidden();
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
+  var ex = globalThis.__pgt2[mkey].ex, H = ex.hidden();
   var n = Math.min(ids.length, ex.max_tokens());
   var view = new Uint32Array(ex.memory.buffer, ex.ids_ptr(), n);
   for (var i = 0; i < n; i++) view[i] = ids[i];
@@ -265,7 +430,7 @@ $js$;
 
 -- throughput helper: embed each id-array `reps` times (skips tokenization)
 CREATE OR REPLACE FUNCTION pgt_bench_ids(mkey text, id_arrays text, reps int) RETURNS float8 LANGUAGE plv8 AS $js$
-  if (!globalThis.__pgt || !globalThis.__pgt[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
   var arrs = JSON.parse(id_arrays), emb = plv8.find_function("pgt_embed_ids");
   var t0 = Date.now();
   for (var r = 0; r < reps; r++) for (var i = 0; i < arrs.length; i++) emb(mkey, arrs[i]);
