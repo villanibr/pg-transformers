@@ -331,8 +331,8 @@ def test_cancelled_load_leaves_a_usable_session(db):
 
 def test_cancelled_query_after_embedding_leaves_the_server_up(db):
     """plv8 3.2.5 as released fails this on PostgreSQL 19 on Arm: once a session has
-    called plv8, a cancel of any query crashes the whole server. See
-    docker/plv8-pg19-signals.patch."""
+    called plv8, a statement timeout crashes the whole server. See
+    docker/plv8-pg19-signals.patch and https://github.com/plv8/plv8/issues/622."""
     with session(db) as other, session(db) as c:
         assert_good(c)
         c.execute("set statement_timeout = 50")
