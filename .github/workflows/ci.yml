@@ -29,6 +29,9 @@ env:
   # one uncased WordPiece model with both kernels, one cased WordPiece model
   # and one sentencepiece model
   MODELS: all-minilm all-minilm-int8 serafim-100m-int8 multilingual-minilm-int8
+  # tokenizers tested without weights; "+chars" gives every character its own
+  # piece, so that no two wrong texts can both become the unknown id
+  TOKENIZERS: bge-m3,multilingual-e5-small,all-minilm+chars,serafim-100m+chars,multilingual-minilm+chars
   # artifact names must differ between the calls of one weekly run
   ARTIFACT: ${{ inputs.rust || 'pinned' }}
   CONSTRAINTS: ${{ !inputs.newest-python-packages && '-c .github/constraints.txt' || '' }}
@@ -82,7 +85,6 @@ jobs:
         run: |
           mkdir upload
           for m in $MODELS; do cp artifacts/"$m"_* artifacts/"$m".wasm artifacts/"$m".relaxed.wasm upload/; done
-          if [ -f artifacts/foldmap.json ]; then cp artifacts/foldmap.json upload/; fi
       - uses: actions/upload-artifact@v7
         with:
           name: artifacts-${{ env.ARTIFACT }}
@@ -139,10 +141,10 @@ jobs:
           python .github/scripts/check_database.py --plv8 ${{ matrix.plv8 }} \
             --fp32 ${{ matrix.fp32 }} --int8 ${{ matrix.int8 }} "${models[@]}"
       - name: test
-        run: PGT_MODELS="${MODELS// /,}" pytest tests/ -v -ra
+        run: PGT_MODELS="${MODELS// /,}" PGT_TOKENIZER_ONLY="$TOKENIZERS" pytest tests/ -v -ra
       - name: full Unicode sweep
         if: inputs.full-sweep
-        run: PGT_FULL_SWEEP=1 PGT_MODELS="${MODELS// /,}" pytest tests/test_edge_cases.py -n auto -ra
+        run: PGT_FULL_SWEEP=1 PGT_MODELS="${MODELS// /,}" PGT_TOKENIZER_ONLY="$TOKENIZERS" pytest tests/test_edge_cases.py -n auto -ra
       - name: database log
         if: failure()
         run: docker compose -f docker/compose.yml logs --tail 200

@@ -13,9 +13,9 @@ dependencies = [
 [project.optional-dependencies]
 # converting models needs the ML stack; loading/verifying artifacts does not.
 # transformers >= 5: older tokenizers keep a trailing space token on
-# whitespace-edge inputs, diverging from sentencepiece (and from this port)
-export = ["torch", "sentence-transformers", "transformers>=5", "sentencepiece"]
-test = ["pytest", "pytest-xdist", "transformers>=5", "sentencepiece"]
+# whitespace-edge inputs, which this port does not
+export = ["torch", "sentence-transformers", "transformers>=5"]
+test = ["pytest", "pytest-xdist", "transformers>=5"]
 
 [project.scripts]
 pg-transformers = "pg_transformers.cli:main"

@@ -10,6 +10,7 @@ import os
 import shutil
 import struct
 import sys
+import unicodedata
 import uuid
 
 import psycopg
@@ -75,7 +76,7 @@ def empty_db():
 def art(tmp_path, monkeypatch):
     """A copy of the model's artifacts that a test may damage."""
     for f in os.listdir(ART):
-        if f.startswith((KEY + "_", KEY + ".")) or f == "foldmap.json":
+        if f.startswith((KEY + "_", KEY + ".")):
             shutil.copyfile(os.path.join(ART, f), tmp_path / f)
     monkeypatch.setenv("PGT_ARTIFACTS", str(tmp_path))
     return tmp_path
@@ -166,9 +167,9 @@ def damage_vocab(c, meta):
                            "and kind in ('wordpiece', 'spm')", (KEY,)).fetchone()
     # point every piece one id further
     v = json.loads(data)
-    table = v["vocab"] if kind == "wordpiece" else v["piece_id"]
-    for piece in table:
-        table[piece] += 1
+    v["pieces"].insert(0, None)
+    if kind == "spm":
+        v["scores"].insert(0, 0)
     c.execute("update pgt_vocab set data=%s where key=%s and kind=%s", (json.dumps(v), KEY, kind))
 
 
@@ -247,8 +248,32 @@ def test_bad_ids(db):
 
 # --- upgrades from 0.3 --------------------------------------------------------
 
+def old_vocab(vocab):
+    """The tokenizer data in the layout of 0.3.3, good enough for plain text.
+    Returns (rows, meta fields)."""
+    new = {kind: json.loads(data) for kind, data in vocab.items()}
+    if "spm" in new:
+        s = new["spm"]
+        rows = {"spm": {"score": dict(zip(s["pieces"], s["scores"])),
+                        "piece_id": {p: i for i, p in enumerate(s["pieces"])},
+                        "min_score": min(s["scores"]), "fairseq_offset": 0,
+                        "unk_id": s["unk_id"], "cls_id": s["cls_id"], "sep_id": s["sep_id"]},
+                "nfkc": {str(ord(k)): v for k, v in new["nfkc"]["map"].items() if len(k) == 1}}
+        lower = False
+    else:
+        w = new["wordpiece"]
+        rows = {"wordpiece": {"vocab": {p: i for i, p in enumerate(w["pieces"]) if p is not None},
+                              "cls": w["cls"], "sep": w["sep"], "unk": w["unk"]}}
+        lower = w["chars"]["map"].get(str(ord("A"))) == "a"
+        if lower:
+            fold = {c: "".join(x for x in unicodedata.normalize("NFD", chr(c))
+                               if unicodedata.category(x) != "Mn") for c in range(1, 0x3000)}
+            rows["fold"] = {str(c): f for c, f in fold.items() if f != chr(c)}
+    return {k: json.dumps(v) for k, v in rows.items()}, {"do_lower_case": lower}
+
+
 def install_old(dsn, key=KEY):
-    """An install as 0.3.3 left it: its SQL file, format 1 meta, same weights."""
+    """An install as 0.3.3 left it: its SQL file, format 1 data, same weights."""
     with open(OLD_SQL, encoding="utf-8") as f:
         sql = f.read()
     # kernels no longer export __heap_base, which 0.3.3 needs
@@ -259,6 +284,8 @@ def install_old(dsn, key=KEY):
     m.key = key
     m.meta = {k: v for k, v in m.meta.items()
               if k not in ("format", "selftest", "min_cosine", "digest")}
+    m.vocab, flags = old_vocab(m.vocab)
+    m.meta.update(flags)
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute(sql)
         loader._store(cur, m, skip_weights=False)

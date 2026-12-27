@@ -18,8 +18,9 @@ kernel that `pgt_load` picks is not the one in this table.
 
 The four models are `all-minilm` (uncased WordPiece, fp32), `all-minilm-int8`,
 `serafim-100m-int8` (cased WordPiece) and `multilingual-minilm-int8`
-(sentencepiece). CI does not cover the other registered models; run `pytest
-tests/` locally after exporting and loading them.
+(sentencepiece). The tokenizers of `bge-m3` and `multilingual-e5-small` are
+tested too, without their weights. CI does not run the other registered
+models; run `pytest tests/` locally after exporting and loading them.
 
 The database images are public:
 `ghcr.io/villanibr/postgres-plv8:17-3.2.5` and `:16-3.1.10`. The `build-image`

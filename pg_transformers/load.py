@@ -166,10 +166,7 @@ def vocab_files(key, meta):
     """(pgt_vocab.kind, artifact file) for each tokenizer data file."""
     if meta["tokenizer"] == "spm":
         return [("spm", f"{key}_spm.json"), ("nfkc", f"{key}_nfkc.json")]
-    files = [("wordpiece", f"{key}_wordpiece.json")]
-    if meta.get("do_lower_case"):
-        files.append(("fold", "foldmap.json"))
-    return files
+    return [("wordpiece", f"{key}_wordpiece.json")]
 
 
 def _check_stale(cur, keys, allow):

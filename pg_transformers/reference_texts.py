@@ -6,6 +6,7 @@ French, accents, legal-style citations, numbers and currency, Unicode edge
 cases, and documents long enough to exercise every position embedding up to
 each model's max_tokens. Deterministic: same list every run.
 """
+import unicodedata
 
 SENTENCES = [
     # Portuguese (accents, cedilla, legal register)
@@ -62,11 +63,25 @@ EDGE_STRINGS = [
     "supercalifragilisticexpialidocious" * 4,
     "MAIÚSCULAS ACENTUADAS: ÁÉÍÓÚ ÂÊÔ ÃÕ Ç",
     "Ação:rescisão(art.483,CLT).Sem espaços!",
+    # letters and accents as separate characters (NFD), as macOS file names and
+    # some PDF extractors produce them
+    unicodedata.normalize("NFD", "A rescisão não é óbvia: ação, coração, à força."),
+    unicodedata.normalize("NFD", "Hợp đồng vô hiệu theo điều khoản số bảy."),
+    # other scripts
+    "Договор аренды № 5 признан недействительным.",
+    "العقد باطل، هل توافق؟",
+    "अनुबंध शून्य है। क्या आप सहमत हैं?",
+    "สัญญาเป็นโมฆะ",
+    "계약은 무효입니다.",
+    # line and paragraph separators, zero width space, superscripts
+    "um\u2028dois\u2029três\u200bquatro x² + H₂O",
+    # special tokens written in the text get their own id
+    "antes [SEP] depois </s> fim <pad> e <mask> aqui [MASK]",
 ]
 
 
 def build():
-    """~120 texts: singles, pairs, and long concatenations (>512 tokens)."""
+    """~85 texts: singles, pairs, and long concatenations (>512 tokens)."""
     texts = list(SENTENCES) + list(EDGE_STRINGS)
     # pairs -> medium length
     for i in range(0, len(SENTENCES) - 1, 2):

@@ -10,10 +10,13 @@ Writes to artifacts/:
                     region); the loader splits by the kernel's byte counts.
   {key}_meta.json   dims + pooling + tokenizer flags
   {key}_refs.json   reference texts with HF token ids + ground-truth embeddings
-  {key}_wordpiece.json / {key}_spm.json + {key}_nfkc.json / foldmap.json
-                    tokenizer data for the plv8 side
+  {key}_wordpiece.json, or {key}_spm.json + {key}_nfkc.json
+                    tokenizer data for the plv8 side (see tokenizer_data.py)
 
 Registry dims are validated against the real HF config; mismatches fail loudly.
+Every download of one export uses the same HF revision, which meta.json records
+together with the version of the tokenizers library. The tokenizer data is
+measured from that library, so its version is part of the result.
 Needs the heavy deps: pip install 'pg-transformers[export]'.
 """
 import json
@@ -22,22 +25,32 @@ import shutil
 
 import numpy as np
 
-from . import registry
+from . import registry, tokenizer_data
 from .reference_texts import build as build_texts
 
 
+def _revision(m):
+    """The commit to export: `revision` in models.toml, else the current main."""
+    if m.get("revision"):
+        return m["revision"]
+    from huggingface_hub import HfApi
+    return HfApi().model_info(m["hf_id"]).sha
+
+
 def export(key):
+    import tokenizers
     from sentence_transformers import SentenceTransformer
     from transformers import AutoTokenizer
 
     m = registry.model(key)
     out_dir = registry.artifacts_dir()
     hf_id, maxn, pos_off = m["hf_id"], m["max_tokens"], m["pos_offset"]
-    print(f"=== {key} ({hf_id}) ===", flush=True)
+    revision = _revision(m)
+    print(f"=== {key} ({hf_id} @ {revision[:12]}) ===", flush=True)
 
-    st = SentenceTransformer(hf_id, device="cpu")
+    st = SentenceTransformer(hf_id, device="cpu", revision=revision)
     st.max_seq_length = maxn
-    tok = AutoTokenizer.from_pretrained(hf_id)
+    tok = AutoTokenizer.from_pretrained(hf_id, revision=revision)
     encoder = st[0].auto_model
     cfg = encoder.config
 
@@ -115,19 +128,23 @@ def export(key):
     print(f"  word {word_bytes/1e6:.0f}MB + rest {rest.size*4/1e6:.0f}MB"
           + (f" + qw {qw.size/1e6:.0f}MB" if quant else ""), flush=True)
 
-    meta = {"key": key, "hf_id": hf_id, "V": V, "H": H, "L": L, "I": I,
+    meta = {"format": tokenizer_data.FORMAT, "key": key, "hf_id": hf_id,
+            "revision": revision, "tokenizers": tokenizers.__version__, "V": V, "H": H, "L": L, "I": I,
             "maxn": maxn, "pos_offset": pos_off, "pool_cls": m["pooling"] == "cls",
             "tokenizer": m["tokenizer"], "quant": m.get("quant"),
             "word_bytes": word_bytes, "rest_bytes": int(rest.size) * 4,
-            "qw_bytes": int(qw.size),
-            "do_lower_case": bool(getattr(tok, "do_lower_case", False))}
-    json.dump(meta, open(os.path.join(out_dir, f"{key}_meta.json"), "w"))
-
-    if m.get("base") and _copy_base_artifacts(key, m["base"], m, out_dir):
+            "qw_bytes": int(qw.size)}
+    # meta.json is written last: while it is missing, nothing here is usable
+    meta_path = os.path.join(out_dir, f"{key}_meta.json")
+    if os.path.exists(meta_path):
+        os.remove(meta_path)
+    if m.get("base") and _copy_base_artifacts(key, m["base"], meta, out_dir):
         print(f"  tokenizer/refs artifacts copied from base {m['base']}", flush=True)
     else:
-        _export_vocab(key, m, tok, out_dir, meta)
+        _export_vocab(key, m, tok, out_dir)
         _export_refs(key, st, tok, maxn, out_dir)
+    with open(meta_path, "w") as f:
+        json.dump(meta, f)
     print("  done", flush=True)
 
 
@@ -139,57 +156,39 @@ def _quant_rows(a):
     return q, scale
 
 
-def _copy_base_artifacts(key, base, m, out_dir):
+def _copy_base_artifacts(key, base, meta, out_dir):
     """Variant entries share the base model's tokenizer and reference outputs;
-    reuse them if the base was already exported (spares the slow nfkc/encode
-    steps). Returns False if any file is missing, so export regenerates."""
+    reuse them if the base was exported from the same revision, with the same
+    tokenizers library and data format. Returns False otherwise, so export
+    makes them again."""
     names = ["_refs.json"] + (["_spm.json", "_nfkc.json"]
-                              if m["tokenizer"] == "spm" else ["_wordpiece.json"])
+                              if meta["tokenizer"] == "spm" else ["_wordpiece.json"])
     srcs = [os.path.join(out_dir, base + n) for n in names]
-    if not all(os.path.exists(s) for s in srcs):
+    base_meta = os.path.join(out_dir, f"{base}_meta.json")
+    if not all(os.path.exists(s) for s in srcs + [base_meta]):
         return False
+    with open(base_meta) as f:
+        have = json.load(f)
+    for k in ("format", "hf_id", "revision", "tokenizers", "tokenizer", "maxn", "pool_cls"):
+        if have.get(k) != meta[k]:
+            print(f"  not reusing {base}: its {k} is {have.get(k)}, this export has {meta[k]}",
+                  flush=True)
+            return False
     for n, s in zip(names, srcs):
         shutil.copyfile(s, os.path.join(out_dir, key + n))
     return True
 
 
-def _export_vocab(key, m, tok, out_dir, meta):
-    from .maps import fold_map, nfkc_map
-    if m["tokenizer"] == "spm":
-        import sentencepiece as spm
-        # transformers >= 5 tokenizers don't expose vocab_file; fetch the
-        # sentencepiece model straight from the hub in that case
-        vf = getattr(tok, "vocab_file", None)
-        if not vf or not os.path.exists(vf):
-            from huggingface_hub import hf_hub_download
-            vf = hf_hub_download(m["hf_id"], "sentencepiece.bpe.model")
-        sp = spm.SentencePieceProcessor(model_file=vf)
-        score, piece_id = {}, {}
-        mn = 1e18
-        for i in range(sp.get_piece_size()):
-            p = sp.id_to_piece(i)
-            s = sp.get_score(i)
-            score[p] = s
-            piece_id[p] = i
-            mn = min(mn, s)
-        spm_json = {"score": score, "piece_id": piece_id, "min_score": mn,
-                    "fairseq_offset": 1, "unk_id": tok.unk_token_id,
-                    "cls_id": tok.cls_token_id, "sep_id": tok.sep_token_id}
-        json.dump(spm_json, open(os.path.join(out_dir, f"{key}_spm.json"), "w"),
-                  ensure_ascii=False)
-        print(f"  spm pieces: {len(score)}; generating exact nfkc map "
-              f"(1.1M sp.normalize calls, ~1 min)...", flush=True)
-        json.dump(nfkc_map(sp), open(os.path.join(out_dir, f"{key}_nfkc.json"), "w"),
-                  ensure_ascii=False)
-    else:
-        v = tok.get_vocab()
-        wp = {"vocab": v, "cls": v["[CLS]"], "sep": v["[SEP]"], "unk": v["[UNK]"]}
-        json.dump(wp, open(os.path.join(out_dir, f"{key}_wordpiece.json"), "w"),
-                  ensure_ascii=False)
-        if meta["do_lower_case"]:
-            fold_path = os.path.join(out_dir, "foldmap.json")
-            if not os.path.exists(fold_path):  # model-independent, generate once
-                json.dump(fold_map(), open(fold_path, "w"), ensure_ascii=False)
+def _export_vocab(key, m, tok, out_dir):
+    top = max(tok.get_vocab().values())
+    if top >= m["vocab_size"]:
+        raise SystemExit(f"{key}: the tokenizer makes ids up to {top}, "
+                         f"the model has {m['vocab_size']} embeddings")
+    print("  measuring the tokenizer library over all code points (up to 1 min)...", flush=True)
+    for kind, data in tokenizer_data.rows(tok, m["tokenizer"]).items():
+        with open(os.path.join(out_dir, f"{key}_{kind}.json"), "w", encoding="utf-8") as f:
+            f.write(tokenizer_data.dump(data))
+        print(f"  {kind}: {len(data.get('pieces') or data['map'])} entries", flush=True)
 
 
 def _export_refs(key, st, tok, maxn, out_dir):
@@ -199,6 +198,10 @@ def _export_refs(key, st, tok, maxn, out_dir):
     refs = []
     for t, e in zip(texts, emb):
         ids = tok(t, truncation=True, max_length=maxn)["input_ids"]
+        # the embedding must come from the ids we store beside it
+        used = st.tokenizer(t, truncation=True, max_length=maxn)["input_ids"]
+        if ids != used:
+            raise SystemExit(f"{key}: AutoTokenizer and SentenceTransformer disagree on {t[:60]!r}")
         refs.append({"text": t, "ids": ids, "emb": [round(float(x), 6) for x in e]})
     json.dump(refs, open(os.path.join(out_dir, f"{key}_refs.json"), "w"),
               ensure_ascii=False)

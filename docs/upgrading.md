@@ -59,7 +59,9 @@ pg-transformers verify bge-m3
 
 `load` runs in one transaction. If anything fails, the database keeps the old
 functions and models, and they still work. Until the commit the old and the
-new weights are both on disk, so have free space for a second copy.
+new weights are both on disk, so have free space for a second copy. To avoid
+that, pass `--skip-weights`: it keeps the stored weights if they are identical
+to the exported ones, and stops with an error if not.
 
 The SQL functions are shared by all models in the database. If you leave out
 an installed model, `load` stops and lists it. `--allow-stale-models` loads
@@ -71,6 +73,10 @@ them again.
 Reconnect the sessions that use the models, or recycle the connection pool.
 The new functions do not use what a session loaded with the old ones: a
 session that stays open loads the new model on its next call.
+
+This is different when you load a model again later, with 0.4 already
+installed: an open session keeps the copy it has until it reconnects or calls
+`pgt_load('<key>')`.
 
 ## 4. Recompute embeddings
 
