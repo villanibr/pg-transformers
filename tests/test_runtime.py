@@ -155,9 +155,12 @@ def test_selftest_has_plain_and_decomposed_text(db):
 # --- pgt_load refuses damaged models ----------------------------------------
 
 def _overwrite(conn, table, offset, data):
-    """Overwrite bytes of the model's first chunk."""
-    conn.execute(f"update {table} set chunk = overlay(chunk placing %b from %s) "
-                 f"where key=%s and idx=0", (data, offset + 1, KEY))
+    """Overwrite bytes at an offset into all the chunks together."""
+    idx, start = divmod(offset, loader.CHUNK)
+    changed = conn.execute(
+        f"update {table} set chunk = overlay(chunk placing %b from %s) where key=%s and idx=%s "
+        "and substr(chunk, %s, %s) <> %b", (data, start + 1, KEY, idx, start + 1, len(data), data))
+    assert changed.rowcount == 1, "nothing was damaged"
 
 
 def damage_weights(c, meta):
@@ -190,7 +193,7 @@ def damage_wasm(c, meta):
 def damage_unused_word_row(c, meta):
     used = {i for t in meta["selftest"] for i in t["ids"]}
     row = meta["word_bytes"] // meta["V"]
-    _overwrite(c, "pgt_word", next(i for i in range(meta["V"]) if i not in used) * row, b"\x55")
+    _overwrite(c, "pgt_word", next(i for i in range(meta["V"]) if i not in used) * row, b"\x55\xaa\x55")
 
 
 def damage_late_position(c, meta):

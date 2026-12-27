@@ -222,7 +222,7 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
   cache[candidate] = loaded;
   try {
     var body = function (signature) {
-      return plv8.execute("select prosrc from pg_proc where oid = $1::regprocedure", [signature])[0].prosrc;
+      return plv8.execute("select prosrc || '' as src from pg_proc where oid = $1::regprocedure", [signature])[0].src;
     };
     var tokenize = new Function('mkey', 'input',
       body(kind === 'spm' ? 'pgt_tok_spm(text,text)' : 'pgt_tok_wordpiece(text,text)'));

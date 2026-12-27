@@ -151,6 +151,8 @@ jobs:
             --fp32 ${{ matrix.fp32 }} --int8 ${{ matrix.int8 }} "${models[@]}"
       - name: test
         run: PGT_MODELS="${MODELS// /,}" PGT_TOKENIZER_ONLY="$TOKENIZERS" pytest tests/ -v -ra
+      - name: loading and upgrading, with a sentencepiece model
+        run: PGT_RUNTIME_MODEL=multilingual-minilm-int8 pytest tests/test_runtime.py -n 2 -ra
       - name: full Unicode sweep
         if: inputs.full-sweep
         run: PGT_FULL_SWEEP=1 PGT_MODELS="${MODELS// /,}" PGT_TOKENIZER_ONLY="$TOKENIZERS" pytest tests/test_edge_cases.py -n auto -ra
