@@ -319,6 +319,18 @@ def test_other_old_models_block_the_load(empty_db):
             c.execute("select pgt_embed('legacy-model', 'some text')")
 
 
+def test_selftest_selection():
+    def ref(text, n=8):
+        return {"text": text, "ids": list(range(n)), "emb": [1.0]}
+    plain, marks, pad = ref("plain"), ref("cafe\u0301"), ref("a <pad> b")
+    assert loader.selftest([plain, marks, pad], 128) == [plain, marks]
+    assert loader.selftest([plain, marks, pad], 512, pos_offset=2) == [plain, marks, pad]
+    for given, message in [([marks], "plain"), ([plain], "decomposed"), ([plain, marks], "<pad>"),
+                           ([plain, ref("cafe\u0301", 500), pad], "decomposed")]:
+        with pytest.raises(LoadError, match=message):
+            loader.selftest(given, 512, pos_offset=2)
+
+
 # --- load.py checks ------------------------------------------------------------
 
 def test_skip_weights_compares_stored_weights(db):

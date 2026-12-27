@@ -65,14 +65,15 @@ def load(keys, dsn=None, skip_weights=False, allow_stale_models=False):
             cur.execute("do $$ globalThis.__pgt2 = {}; $$ language plv8")
 
 
-def selftest(refs, maxn):
+def selftest(refs, maxn, pos_offset=0):
     """Pick the self-test texts from the reference list: one plain text, one
-    with decomposed accents (base letter + combining mark) and, when there is
-    one, a text that spells out "<pad>"."""
+    with decomposed accents (base letter + combining mark) and, for XLM-R
+    position numbering, one that spells out "<pad>": kernels built before 0.4
+    number the tokens after it wrongly, and no other text shows it."""
     short = [r for r in refs if 5 < len(r["ids"]) <= min(SELFTEST_MAX_IDS, maxn - 1)]
 
     def richest(rs):  # more distinct tokens cover more of the word table
-        return max(rs, key=lambda r: len(set(r["ids"])), default=None)
+        return max(rs, key=lambda r: len(set(r["ids"])))
 
     def decomposed(r):
         t = r["text"]
@@ -81,12 +82,14 @@ def selftest(refs, maxn):
     pad = [r for r in short if "<pad>" in r["text"]]
     marks = [r for r in short if decomposed(r) and r not in pad]
     plain = [r for r in short if not decomposed(r) and r not in pad]
-    if not plain or not marks:
-        raise LoadError("the reference texts have no short "
-                        + ("text" if not plain else "text with decomposed accents")
-                        + " for the self-test; export the model again")
-    picked = [richest(plain), richest(marks), richest(pad)]
-    return [{k: r[k] for k in ("text", "ids", "emb")} for r in picked if r]
+    needed = [("plain words", plain), ("decomposed accents", marks)]
+    if pos_offset:
+        needed.append(('a literal "<pad>"', pad))
+    for what, found in needed:
+        if not found:
+            raise LoadError(f"no short reference text with {what} for the self-test; "
+                            "export the model again")
+    return [{k: richest(found)[k] for k in ("text", "ids", "emb")} for _, found in needed]
 
 
 class _Artifacts:
@@ -116,7 +119,7 @@ class _Artifacts:
                             f"{key} and pg-transformers export {key}") from e
         except ValueError as e:  # includes broken JSON and UTF-8
             raise LoadError(f"{key}: broken artifact: {e}") from e
-        self.meta["selftest"] = selftest(refs, self.meta["maxn"])
+        self.meta["selftest"] = selftest(refs, self.meta["maxn"], self.meta["pos_offset"])
         self.meta["min_cosine"] = float(registry.model(key).get("min_cosine", 0.999))
         self.meta["digest"] = self._digest()
 
@@ -137,7 +140,7 @@ class _Artifacts:
             raise LoadError(
                 f"{self.key}: the artifacts are in format {self.meta.get('format', 1)}, this "
                 f"version needs format {FORMAT}; run pg-transformers export {self.key} again")
-        lost = [k for k in ("V", "H", "maxn", "tokenizer", "word_bytes", "rest_bytes", "qw_bytes")
+        lost = [k for k in ("V", "H", "maxn", "pos_offset", "tokenizer", "word_bytes", "rest_bytes", "qw_bytes")
                 if k not in self.meta]
         if lost:
             raise ValueError(f"meta.json has no {', '.join(lost)}")
