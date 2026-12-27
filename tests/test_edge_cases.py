@@ -26,6 +26,7 @@ import json
 import os
 import random
 import sys
+import time
 import unicodedata
 
 import pytest
@@ -78,6 +79,8 @@ TEXTS = SENTENCES + [
     # accents that survive accent stripping are put in canonical order
     "a\U0001d165\U0001d16db", "a\u302e\u302ab", "a\u0301\u0323\u302eb", "x\u0f39\u0f72\u0f71y",
     "a\u302e\U0001d165b", "a\u302e\u0941\U0001d165b", "a\u302e\u0301\U0001d165b", "a\u302e\u200b\U0001d165b",
+    # a mark that is stripped but decomposes does not stop the reordering
+    "\u302e\u0344\U0001d165", "\u302f\u0f73\U0001d165",
     # clusters: a short one is replaced whole, a long one character by character
     "\u0958\u0300", "\u0915\u094d\u0958\u0300", "\u00bd\u0301", "\u00bd\u0301\u0301\u0301", "ﬁ\u0301", "\r\n",
     "\u0600a", "\u0600\u00bd", "\u1100\u1161\u11a8\u11a8", "\uac00\u11a8", "\u00a9\u200d\u00ae\u0300", "\u2122\u0308",
@@ -293,6 +296,8 @@ def test_quick_characters(model):
     cps += random.Random(1).sample(maps.CODE_POINTS, 5000)
     cps += range(0x1AB0, 0x1B00)   # marks that new Unicode versions keep adding to
     model.check(f(chr(c)) for c in cps for f in ("a{}b".format, "{}\u0301 x".format, "\u00bd{}".format))
+    # every mark between two that survive accent stripping and are out of order
+    model.check(f"\u302e{chr(c)}\U0001d165b" for c in MARKS)
 
 
 @each_model
@@ -300,6 +305,17 @@ def test_quick_random(model):
     rng = random.Random(2)
     model.check(mark_texts(rng, 3000) + jamo_texts(rng, 1000) + emoji_texts(rng, 1000)
                 + random_texts(rng, 3000, model.tok))
+
+
+@each_model
+def test_long_run_of_marks(model):
+    """Time must grow with the length, not with its square: this text took
+    seconds on plv8 3.2 when each mark was inserted in place."""
+    text = "a" + "\u302e\U0001d165" * 40_000
+    model.check([text])
+    t0 = time.monotonic()
+    model.db([text])
+    assert time.monotonic() - t0 < 2
 
 
 @each_model

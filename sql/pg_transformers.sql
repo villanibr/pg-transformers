@@ -281,7 +281,7 @@ CREATE OR REPLACE FUNCTION pgt_tok_wordpiece(mkey text, input text) RETURNS int[
   var SPACE = 1, DROP = 2, PAD = 4, PUNCT = 8, BARRIER = 16;
   var ids = [V.cls];
   var cur = '', curLen = 0;      // current word, and its length in code points
-  var run = [];                  // surviving accents waiting for canonical order
+  var run = [], sorted = true;   // surviving accents waiting for canonical order
 
   function word(w, len) {
     if (ids.length >= MAX) return;
@@ -306,16 +306,17 @@ CREATE OR REPLACE FUNCTION pgt_tok_wordpiece(mkey text, input text) RETURNS int[
     else { cur += String.fromCodePoint(c); curLen++; }
   }
   function flushRun() {
+    // one stable sort per run; inserting in place is quadratic on long runs
+    if (!sorted) run.sort(function (a, b) { return a.k - b.k; });
     for (var i = 0; i < run.length; i++) emit(run[i].c);
-    run = [];
+    run = []; sorted = true;
   }
   function put(c) {
     if (!sorts) { emit(c); return; }
     var k = order.get(c);
     if (k === undefined) { if (run.length) flushRun(); emit(c); return; }
-    var i = run.length;
-    while (i > 0 && run[i - 1].k > k) i--;
-    run.splice(i, 0, { k: k, c: c });
+    if (run.length && run[run.length - 1].k > k) sorted = false;
+    run.push({ k: k, c: c });
   }
   function text(s) {
     for (var i = 0; i < s.length && ids.length < MAX; i++) {

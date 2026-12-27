@@ -116,11 +116,13 @@ def wordpiece_chars(clean_text, handle_chinese_chars, strip_accents, lowercase):
     text, order, hangul = {}, {}, False
     if strip_accents:
         stripped = dict(zip(CODE_POINTS, _each(bert(strip_accents=True), chars)))
-        rank = _mark_order(normalizers.NFD().normalize_str, stripped)
-        # survivors need their rank; removed marks without one stop reordering
+        nfd = normalizers.NFD().normalize_str
+        rank = _mark_order(nfd, stripped)
+        # survivors need their rank; removed marks without one stop reordering.
+        # Seven marks decompose (U+0344), so ask about what they become
         order = {c: r for c, r in rank.items() if stripped[c]}
         for c, s in stripped.items():
-            if s == "" and c not in rank and not flags[c] & WP_DROP:
+            if s == "" and not flags[c] & WP_DROP and any(ord(x) not in rank for x in nfd(chr(c))):
                 flags[c] |= WP_BARRIER
         hangul = all(stripped[c] == _jamo(c) for c in range(0xAC00, 0xD7A4))
         if not hangul:
