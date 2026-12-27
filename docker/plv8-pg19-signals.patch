@@ -1,0 +1,125 @@
+diff --git a/plv8.cc b/plv8.cc
+index 2b6d751..1a5a3a2 100644
+--- a/plv8.cc
++++ b/plv8.cc
+@@ -760,13 +760,40 @@ void *int_handler = NULL;
+ void *term_handler = NULL;
+ void *abt_handler = NULL;
+ 
++// PostgreSQL 19 installs its handlers with SA_SIGINFO, so they take three
++// arguments. signal() drops that flag, both when it returns the old handler and
++// when it puts it back, and the handler then reads an invalid siginfo_t. Keep
++// the whole sigaction instead. The pointers above only tell if it was saved.
++static struct sigaction int_action, term_action, abt_action;
++
++static void signal_handler(int sig, siginfo_t *info, void *context);
++
++static void *
++install_handler(int sig, struct sigaction *old) {
++	struct sigaction act;
++	memset(&act, 0, sizeof(act));
++	sigemptyset(&act.sa_mask);
++	act.sa_flags = SA_RESTART | SA_SIGINFO;
++	act.sa_sigaction = signal_handler;
++	sigaction(sig, &act, old);
++	return (old->sa_flags & SA_SIGINFO) ? (void *) old->sa_sigaction : (void *) old->sa_handler;
++}
++
++static void
++call_handler(const struct sigaction *old, int sig, siginfo_t *info, void *context) {
++	if (old->sa_flags & SA_SIGINFO)
++		old->sa_sigaction(sig, info, context);
++	else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN)
++		old->sa_handler(sig);
++}
++
+ /*
+  * signal handler
+  *
+  * This function kills the execution of the v8 process if a signal is called
+  */
+-void
+-signal_handler (int sig) {
++static void
++signal_handler (int sig, siginfo_t *info, void *context) {
+ 	elog(DEBUG1, "cancelling execution");
+ 	auto running_context = GetPlv8Context();
+ 	running_context->interrupted = true;
+@@ -776,17 +803,17 @@ signal_handler (int sig) {
+ 	switch(sig) {
+ 		case SIGINT:
+ 			if (int_handler != NULL) {
+-				((void (*)(int)) int_handler)(sig);
++				call_handler(&int_action, sig, info, context);
+ 			}
+ 			break;
+ 		case SIGTERM:
+ 			if (term_handler != NULL) {
+-				((void (*)(int)) term_handler)(sig);
++				call_handler(&term_action, sig, info, context);
+ 			}
+ 			break;
+ 		case SIGABRT:
+ 			if (abt_handler != NULL) {
+-				((void (*)(int)) abt_handler)(sig);
++				call_handler(&abt_action, sig, info, context);
+ 			}
+ 			break;
+ 	}
+@@ -815,15 +842,15 @@ DoCall(Local<Context> ctx, Handle<Function> fn, Handle<Object> receiver,
+ 
+ 	// set up the signal handlers
+ 	if (int_handler == NULL) {
+-		int_handler = (void *) signal(SIGINT, signal_handler);
++		int_handler = install_handler(SIGINT, &int_action);
+ 	}
+ 
+ 	if (term_handler == NULL) {
+-		term_handler = (void *) signal(SIGTERM, signal_handler);
++		term_handler = install_handler(SIGTERM, &term_action);
+ 	}
+ 
+ 	if (abt_handler == NULL) {
+-		abt_handler = (void *) signal(SIGABRT, signal_handler);
++		abt_handler = install_handler(SIGABRT, &abt_action);
+ 	}
+ 
+ #ifdef EXECUTION_TIMEOUT
+@@ -860,9 +887,9 @@ DoCall(Local<Context> ctx, Handle<Function> fn, Handle<Object> receiver,
+ #endif
+ 
+ 	// reset signal handlers
+-	signal(SIGINT, (void (*)(int)) int_handler);
+-	signal(SIGTERM, (void (*)(int)) term_handler);
+-	signal(SIGABRT, (void (*)(int)) abt_handler);
++	sigaction(SIGINT, &int_action, NULL);
++	sigaction(SIGTERM, &term_action, NULL);
++	sigaction(SIGABRT, &abt_action, NULL);
+ 
+ 	HandleUnhandledPromiseRejections();
+ 
+@@ -1598,11 +1625,11 @@ CompileFunction(
+ 
+ 	// set up the signal handlers
+ 	if (int_handler == NULL) {
+-		int_handler = (void *) signal(SIGINT, signal_handler);
++		int_handler = install_handler(SIGINT, &int_action);
+ 	}
+ 
+ 	if (term_handler == NULL) {
+-		term_handler = (void *) signal(SIGTERM, signal_handler);
++		term_handler = install_handler(SIGTERM, &term_action);
+ 	}
+ 
+ #ifdef EXECUTION_TIMEOUT
+@@ -1645,8 +1672,8 @@ CompileFunction(
+ 	}
+ #endif
+ #endif
+-	signal(SIGINT, (void (*)(int)) int_handler);
+-	signal(SIGTERM, (void (*)(int)) term_handler);
++	sigaction(SIGINT, &int_action, NULL);
++	sigaction(SIGTERM, &term_action, NULL);
+ 
+ 	HandleUnhandledPromiseRejections();
+ 

@@ -14,6 +14,8 @@ model; **probe-verified** = probe passed, models not yet exercised;
 | Target | plv8 | wasm+SIMD | Notes | Status |
 |---|---|---|---|---|
 | Self-hosted PostgreSQL 17 | 3.2.4 | yes | [notes](notes/self-hosted.md) | verified (all 3 models) |
+| Self-hosted PostgreSQL 17 and 18 | 3.2.5 | yes | [notes](notes/self-hosted.md) | verified |
+| Self-hosted PostgreSQL 19 | 3.2.5 + patch | yes | needs a [patched plv8](requirements.md) | verified |
 | AWS Aurora PostgreSQL 18.3 | 3.2.4 | yes | [notes](notes/aws-aurora.md) | probe-verified |
 | AWS Aurora PostgreSQL 17.9 | 3.1.10 | yes | [notes](notes/aws-aurora.md) | probe-verified |
 | AWS RDS PostgreSQL 17.10 | 3.1.10 | yes | [notes](notes/aws-rds.md) | probe-verified |

@@ -326,6 +326,24 @@ def test_cancelled_load_leaves_a_usable_session(db):
     assert cancelled > 5
 
 
+def test_cancelled_query_after_embedding_leaves_the_server_up(db):
+    """plv8 3.2.5 as released fails this on PostgreSQL 19: once a session has
+    called plv8, a cancel of any query crashes the whole server. See
+    docker/plv8-pg19-signals.patch."""
+    with session(db) as other, session(db) as c:
+        assert_good(c)
+        c.execute("set statement_timeout = 50")
+        for query in ("select pg_sleep(5)", "do $$ plv8.execute('select pg_sleep(5)') $$ language plv8"):
+            with pytest.raises(psycopg.errors.QueryCanceled):
+                c.execute(query)
+        c.execute("set statement_timeout = 0")
+        assert_good(c)
+        other.execute("select pg_terminate_backend(%s)", (c.info.backend_pid,))
+        with pytest.raises(psycopg.OperationalError):
+            c.execute("select 1")
+        assert_good(other)
+
+
 def test_model_replaced_while_it_is_being_loaded(db):
     """Another session commits a new version after pgt_load read part of the
     old one. The session must end up with the new one, not with a mix."""

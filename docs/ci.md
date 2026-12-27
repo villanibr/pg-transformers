@@ -10,11 +10,13 @@ the test suite inside these databases:
 | plv8 | PostgreSQL | CPU | fp32 kernel | int8 kernel |
 |---|---|---|---|---|
 | 3.2.5 (V8 11.5) | 17 | x86 | relaxed SIMD | baseline |
+| 3.2.5 (V8 11.5) | 18 | x86 | relaxed SIMD | baseline |
+| 3.2.5 (V8 11.5) | 19 | x86 | relaxed SIMD | baseline |
 | 3.1.10 (V8 9.7) | 16 | x86 | baseline | baseline |
 | 3.2.5 (V8 11.5) | 17 | Arm | relaxed SIMD | relaxed SIMD |
 
-`.github/scripts/check_database.py` fails the run when the plv8 version or the
-kernel that `pgt_load` picks is not the one in this table.
+`.github/scripts/check_database.py` fails the run when the PostgreSQL version,
+the plv8 version or the kernel that `pgt_load` picks is not the one in this table.
 
 The four models are `all-minilm` (uncased WordPiece, fp32), `all-minilm-int8`,
 `serafim-100m-int8` (cased WordPiece) and `multilingual-minilm-int8`
@@ -23,9 +25,9 @@ tested too, without their weights. CI does not run the other registered
 models; run `pytest tests/` locally after exporting and loading them.
 
 The database images are public:
-`ghcr.io/villanibr/postgres-plv8:17-3.2.5` and `:16-3.1.10`. The `build-image`
-workflow builds the first from `docker/Dockerfile`. The second can only be
-copied, because plv8 3.1.10 no longer builds.
+`ghcr.io/villanibr/postgres-plv8`, with the tags `17-3.2.5`, `18-3.2.5`,
+`19-3.2.5` and `16-3.1.10`. The `build-image` workflow builds the first three
+from `docker/Dockerfile`. The last can only be copied, because plv8 3.1.10 no longer builds.
 
 ## Every week
 

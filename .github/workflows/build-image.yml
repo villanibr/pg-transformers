@@ -10,7 +10,7 @@ on:
         default: '["17", "18", "19"]'
   push:
     branches: [main]
-    paths: [docker/Dockerfile]
+    paths: [docker/Dockerfile, docker/plv8-pg19-signals.patch]
 
 permissions:
   contents: read

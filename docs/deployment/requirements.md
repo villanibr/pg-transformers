@@ -6,6 +6,13 @@ PostgreSQL has these, it runs, whoever hosts it:
 1. **plv8 >= 3.1** installed (`CREATE EXTENSION plv8`). On managed offerings
    this means plv8 is on the provider's extension allow-list; no native code
    of ours is ever installed.
+   On PostgreSQL 19, plv8 3.2.5 as released has a serious bug: once a session
+   has called any plv8 function, cancelling a query in it (Ctrl+C,
+   `statement_timeout`) crashes the whole server. PostgreSQL 19 passes more
+   arguments to its signal handlers, and plv8 puts them back in a way that
+   loses them. Our `19-3.2.5` image has a fix,
+   [docker/plv8-pg19-signals.patch](../../docker/plv8-pg19-signals.patch).
+   With another build of plv8, apply it or stay on PostgreSQL 18.
 2. **WebAssembly with SIMD** exposed by plv8's V8. True for every plv8 3.1+
    build we have seen, but verify with the probe.
    Relaxed SIMD (FMA and int8 dot-product instructions) is optional and

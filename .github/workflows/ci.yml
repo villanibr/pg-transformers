@@ -95,19 +95,21 @@ jobs:
   # The whole suite inside real databases.
   database:
     needs: artifacts
-    name: plv8 ${{ matrix.plv8 }} on ${{ matrix.arch }}
+    name: PostgreSQL ${{ matrix.pg }}, plv8 ${{ matrix.plv8 }}, ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { plv8: 3.2.5, tag: 17-3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
-          - { plv8: 3.1.10, tag: 16-3.1.10, arch: x86, runner: ubuntu-latest, fp32: baseline, int8: baseline }
+          - { pg: 17, plv8: 3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
+          - { pg: 18, plv8: 3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
+          - { pg: 19, plv8: 3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
+          - { pg: 16, plv8: 3.1.10, arch: x86, runner: ubuntu-latest, fp32: baseline, int8: baseline }
           # the only place where the int8 models run the relaxed SIMD kernel
-          - { plv8: 3.2.5, tag: 17-3.2.5, arch: arm, runner: ubuntu-24.04-arm, fp32: relaxed, int8: relaxed }
+          - { pg: 17, plv8: 3.2.5, arch: arm, runner: ubuntu-24.04-arm, fp32: relaxed, int8: relaxed }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     env:
-      PGT_PLV8_TAG: ${{ matrix.tag }}
+      PGT_PLV8_TAG: ${{ matrix.pg }}-${{ matrix.plv8 }}
     steps:
       - uses: actions/checkout@v7
       - name: start PostgreSQL + plv8
@@ -138,7 +140,7 @@ jobs:
       - name: plv8 version and kernel flavors are the expected ones
         run: |
           read -ra models <<< "$MODELS"
-          python .github/scripts/check_database.py --plv8 ${{ matrix.plv8 }} \
+          python .github/scripts/check_database.py --pg ${{ matrix.pg }} --plv8 ${{ matrix.plv8 }} \
             --fp32 ${{ matrix.fp32 }} --int8 ${{ matrix.int8 }} "${models[@]}"
       - name: test
         run: PGT_MODELS="${MODELS// /,}" PGT_TOKENIZER_ONLY="$TOKENIZERS" pytest tests/ -v -ra
