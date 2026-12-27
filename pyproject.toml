@@ -21,7 +21,7 @@ test = ["pytest", "transformers", "sentencepiece"]
 pg-transformers = "pg_transformers.cli:main"
 
 [project.urls]
-Repository = "https://github.com/exatodigital/pg-transformers"
+Repository = "https://github.com/villanibr/pg-transformers"
 
 [build-system]
 requires = ["setuptools>=68"]
