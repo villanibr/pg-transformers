@@ -27,6 +27,21 @@ worst cases are in the README benchmark tables). int8 models also spend a
 moment in `pgt_load` precomputing weight row sums, part of moving the
 activation zero-point out of the inner loop.
 
+## Where the word table goes
+
+The kernel has no allocator. Weights, activations and the stack have fixed
+places in the memory that the wasm module declares, and nothing in the kernel
+grows that memory. Only the word table comes from outside: `pgt_load` reads
+the memory's size before growing it, grows it by the size of the table, writes
+the table at the old end, and passes that address to `set_word_base`. The
+bench in `bench/node_wasm.js` does the same.
+
+This needs no symbol from the linker, so it does not depend on the Rust
+version. Releases up to 0.3.3 used `__heap_base`, which Rust stopped exporting
+in 1.97 (see [upgrading.md](upgrading.md)). Code that allocates in the kernel
+would break the scheme, because an allocator may also grow the memory and
+expect to own the new pages.
+
 ## Why int8 ignores relaxed SIMD on x86
 
 The V8 in plv8 3.2.x (11.5) lowers the relaxed int8 dot to a
