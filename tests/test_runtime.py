@@ -5,11 +5,14 @@ dropped afterwards, so nothing here touches installed models. Needs the right
 to create databases, and the artifacts of one small model (PGT_RUNTIME_MODEL,
 default all-minilm-int8).
 """
+import hashlib
 import json
 import os
 import shutil
 import struct
 import sys
+import threading
+import time
 import unicodedata
 import uuid
 
@@ -41,9 +44,9 @@ def _admin(sql):
         c.execute(sql)
 
 
-def _new_db(template="template0"):
+def _new_db(template="template0", options=""):
     name = "pgt_test_" + uuid.uuid4().hex[:12]
-    _admin(f"create database {name} template {template}")
+    _admin(f"create database {name} template {template} {options}")
     return name
 
 
@@ -80,6 +83,28 @@ def art(tmp_path, monkeypatch):
             shutil.copyfile(os.path.join(ART, f), tmp_path / f)
     monkeypatch.setenv("PGT_ARTIFACTS", str(tmp_path))
     return tmp_path
+
+
+def sign_artifacts(art):
+    """Make meta.json agree with files that a test changed."""
+    path = art / f"{KEY}_meta.json"
+    meta = json.loads(path.read_text())
+    meta["files"] = {n: hashlib.sha256((art / f"{KEY}_{n}").read_bytes()).hexdigest()
+                     for n in meta["files"]}
+    path.write_text(json.dumps(meta))
+
+
+def sign_stored(conn):
+    """Make the stored checksums agree with rows that a test changed, so that
+    only the self-test can find the damage. Also a new digest."""
+    conn.execute("""update pgt_model m set meta = meta || jsonb_build_object('digest', gen_random_uuid(),
+        'sha256', jsonb_build_object(
+          'wasm', encode(sha256(wasm), 'hex'), 'wasm_relaxed', encode(sha256(wasm_relaxed), 'hex'),
+          'vocab', (select jsonb_object_agg(kind, encode(sha256(convert_to(data, 'UTF8')), 'hex'))
+                    from pgt_vocab where key = m.key),
+          'pgt_rest', (select jsonb_agg(encode(sha256(chunk), 'hex') order by idx) from pgt_rest where key = m.key),
+          'pgt_word', (select jsonb_agg(encode(sha256(chunk), 'hex') order by idx) from pgt_word where key = m.key)))
+        where key = %s""", (KEY,))
 
 
 def session(dsn):
@@ -162,6 +187,28 @@ def damage_wasm(c, meta):
               "wasm_relaxed = substr(wasm_relaxed, 1, length(wasm_relaxed) / 2) where key=%s", (KEY,))
 
 
+def damage_unused_word_row(c, meta):
+    used = {i for t in meta["selftest"] for i in t["ids"]}
+    row = meta["word_bytes"] // meta["V"]
+    _overwrite(c, "pgt_word", next(i for i in range(meta["V"]) if i not in used) * row, b"\x55")
+
+
+def damage_late_position(c, meta):
+    _overwrite(c, "pgt_rest", 4 * meta["H"] * (loader.SELFTEST_MAX_IDS + 5), b"\x55\x55\x55")
+
+
+def damage_unused_piece(c, meta):
+    c.execute("update pgt_vocab set data = replace(data, '\"contract\"', '\"cantract\"') where key=%s", (KEY,))
+
+
+def damage_missing_chunk(c, meta):
+    c.execute("delete from pgt_word where key=%s and idx=0", (KEY,))
+
+
+def damage_no_checksums(c, meta):
+    c.execute("update pgt_model set meta = meta - 'sha256' where key=%s", (KEY,))
+
+
 def damage_vocab(c, meta):
     kind, data = c.execute("select kind, data from pgt_vocab where key=%s "
                            "and kind in ('wordpiece', 'spm')", (KEY,)).fetchone()
@@ -185,20 +232,34 @@ def damage_format(c, meta):
     c.execute("update pgt_model set meta = meta - 'format' where key=%s", (KEY,))
 
 
-@pytest.mark.parametrize("damage, message", [
-    (damage_weights, "cosine with the PyTorch embedding"),
-    (damage_nan, "instead of 1"),
-    (damage_word_row, "cosine with the PyTorch embedding"),
-    (damage_short_weights, "pgt_rest incomplete"),
-    (damage_wasm, "WebAssembly"),
-    (damage_vocab, "token ids differ"),
-    (damage_no_vocab, "no tokenizer data"),
-    (damage_no_selftest, "without a self-test"),
-    (damage_format, "stored in format 1"),
+@pytest.mark.parametrize("damage, message, signed", [
+    # found by the checksums, also where the self-test does not look
+    (damage_weights, "stored pgt_rest .* is damaged", False),
+    (damage_late_position, "stored pgt_rest .* is damaged", False),
+    (damage_short_weights, "stored pgt_rest .* is damaged", False),
+    (damage_word_row, "stored pgt_word .* is damaged", False),
+    (damage_unused_word_row, "stored pgt_word .* is damaged", False),
+    (damage_missing_chunk, "stored pgt_word .* is damaged", False),
+    (damage_wasm, "stored kernel .* is damaged", False),
+    (damage_vocab, "stored tokenizer data .* is damaged", False),
+    (damage_unused_piece, "stored tokenizer data .* is damaged", False),
+    (damage_no_vocab, "no tokenizer data", False),
+    (damage_no_selftest, "without a self-test", False),
+    (damage_no_checksums, "without a self-test or checksums", False),
+    (damage_format, "stored in format 1", False),
+    # found by the other checks when the checksums agree
+    (damage_weights, "cosine with the PyTorch embedding", True),
+    (damage_nan, "instead of 1", True),
+    (damage_word_row, "cosine with the PyTorch embedding", True),
+    (damage_short_weights, "pgt_rest incomplete", True),
+    (damage_wasm, "WebAssembly", True),
+    (damage_vocab, "token ids differ", True),
 ])
-def test_damaged_model_is_refused(db, damage, message):
+def test_damaged_model_is_refused(db, damage, message, signed):
     with session(db) as c:
         damage(c, one(c, "select meta from pgt_model where key=%s", KEY))
+        if signed:
+            sign_stored(c)
         for call in ("select pgt_load(%s)", "select pgt_embed(%s, 'some text')"):
             with pytest.raises(psycopg.Error, match=message):
                 c.execute(call, (KEY,))
@@ -217,10 +278,86 @@ def test_failed_reload_keeps_the_loaded_copy(db):
     with session(db) as c:
         assert_good(c)
         damage_weights(c, one(c, "select meta from pgt_model where key=%s", KEY))
-        c.execute("""update pgt_model set meta = meta || '{"digest": "other"}' where key=%s""", (KEY,))
+        sign_stored(c)
         with pytest.raises(psycopg.Error, match="cosine"):
             c.execute("select pgt_load(%s)", (KEY,))
         assert_good(c)
+
+
+def test_cancelled_load_leaves_a_usable_session(db):
+    """plv8 crashes the server on the next call when a cancel arrives while it
+    converts a stored value; pgt_load must not let it do that. Timeouts from
+    2 ms to a whole load hit every query of it."""
+    def reconnect():
+        for _ in range(40):
+            try:
+                return session(db)
+            except psycopg.OperationalError:   # the server restarts after a crash
+                time.sleep(0.5)
+        return session(db)
+
+    with session(db) as c:
+        t0 = time.monotonic()
+        c.execute("select pgt_load(%s)", (KEY,))
+        whole = 1000 * (time.monotonic() - t0)
+    cancelled, crashed = 0, []
+    for i in range(40):
+        timeout = max(2, round(whole * i / 40))
+        call = "select pgt_load(%s)" if i % 2 else "select pgt_embed(%s, 'some text')"
+        with reconnect() as c:
+            c.execute(f"set statement_timeout = {timeout}")
+            try:
+                c.execute(call, (KEY,))
+                continue
+            except psycopg.Error as e:
+                # plv8 itself turns a cancel into "missing error text" now and
+                # then, so the kind of error is not checked; a crash closes c
+                if c.closed:
+                    crashed.append((timeout, str(e).split("\n")[0]))
+                    continue
+                cancelled += 1
+            try:
+                c.execute("set statement_timeout = 0")
+                assert_good(c)
+                assert_good(c)
+            except psycopg.OperationalError as e:
+                crashed.append((timeout, str(e).split("\n")[0]))
+    assert not crashed
+    assert cancelled > 5
+
+
+def test_model_replaced_while_it_is_being_loaded(db):
+    """Another session commits a new version after pgt_load read part of the
+    old one. The session must end up with the new one, not with a mix."""
+    result = []
+
+    def reader():
+        with session(db) as c:
+            try:
+                c.execute("select pgt_load(%s)", (KEY,))
+                c.execute("""create function pg_temp.digest(k text) returns text language plv8 as
+                             $$ return globalThis.__pgt2[k].meta.digest $$""")
+                result.append(one(c, "select pg_temp.digest(%s)", KEY))
+            except psycopg.Error as e:
+                result.append(e)
+
+    with session(db) as watch, psycopg.connect(db) as writer:
+        writer.execute("lock table pgt_word in access exclusive mode")
+        t = threading.Thread(target=reader)
+        t.start()
+        for _ in range(200):   # it has read pgt_model and pgt_rest, and waits for pgt_word
+            if one(watch, "select count(*) from pg_locks where not granted "
+                          "and relation = 'pgt_word'::regclass"):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("pgt_load did not wait for the lock")
+        damage_unused_word_row(writer, one(writer, "select meta from pgt_model where key=%s", KEY))
+        sign_stored(writer)
+        want = one(writer, "select meta->>'digest' from pgt_model where key=%s", KEY)
+        writer.commit()
+        t.join(60)
+    assert result == [want]
 
 
 # --- pgt_embed_ids refuses bad input -----------------------------------------
@@ -283,7 +420,7 @@ def install_old(dsn, key=KEY):
     m = loader._Artifacts(KEY)
     m.key = key
     m.meta = {k: v for k, v in m.meta.items()
-              if k not in ("format", "selftest", "min_cosine", "digest")}
+              if k not in ("format", "selftest", "min_cosine", "digest", "files")}
     m.vocab, flags = old_vocab(m.vocab)
     m.meta.update(flags)
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
@@ -302,9 +439,10 @@ def test_failed_upgrade_leaves_old_install_working(empty_db, art):
         before = one(opened, "select pgt_embed(%s, 'some text')", KEY)
         old_functions = functions(opened)
         assert_good(opened)
-        # passes the artifact check (same size), fails the self-test
+        # passes the artifact check, fails the self-test
         with open(art / f"{KEY}_word.bin", "r+b") as f:
             f.write(b"\x55\xaa" * (os.path.getsize(f.name) // 2))
+        sign_artifacts(art)
         with pytest.raises(LoadError, match="self-test"):
             load(KEY, dsn=empty_db)
         assert functions(opened) == old_functions
@@ -322,6 +460,101 @@ def test_open_session_across_the_upgrade(empty_db, skip_weights):
         assert_good(opened)   # new functions, so it loads the new model
         assert cached_keys(opened) == [KEY]
         assert one(opened, "select pgt_load(%s)", KEY).startswith("already loaded")
+
+
+def test_upgrade_keeps_the_rights_of_application_roles(empty_db):
+    """0.4 adds a function, and here PUBLIC gets no rights on new functions."""
+    install_old(empty_db)
+    role = "pgt_test_" + uuid.uuid4().hex[:12]
+    _admin(f"create role {role}")
+    try:
+        with session(empty_db) as c:
+            c.execute(f"""alter default privileges revoke execute on functions from public;
+                revoke execute on all functions in schema public from public;
+                grant execute on all functions in schema public to {role};
+                grant select on pgt_model, pgt_rest, pgt_word, pgt_vocab to {role}""")
+        load(KEY, dsn=empty_db)
+        with session(empty_db) as c:
+            c.execute(f"set role {role}")
+            assert_good(c)
+            c.execute("reset role")
+            for f in ("pgt_load(text,text)", "pgt_parse_vocab(text)", "pgt_load_chunk(bytea,text)"):
+                assert not one(c, "select has_function_privilege('public', %s, 'execute')", f)
+            c.execute(f"drop owned by {role}")
+    finally:
+        _admin(f"drop role {role}")
+
+
+def test_a_load_does_not_hold_the_weights_twice(db):
+    """plv8 keeps query results until the function ends, so chunks must not be
+    query results: with bge-m3 that would be 2.2GB more."""
+    peak = r"select substring(pg_read_file('/proc/self/status') from 'VmHWM:\s+(\d+)')::int / 1024"
+    n = 24
+    with session(db) as c:
+        c.execute("create table big (key text, idx int, chunk bytea, primary key (key, idx))")
+        c.execute("alter table big alter chunk set storage external")
+        c.execute("insert into big select 'x', i, convert_to(repeat('0123456789abcdef', 1048576), 'UTF8') "
+                  "from generate_series(1, %s) i", (n,))
+    with session(db) as c:
+        c.execute("select pgt_load(%s)", (KEY,))
+        before = one(c, peak)
+        c.execute("""create function pg_temp.run() returns int language plv8 as $$
+            var n = 0; globalThis.__pgt2_sink = function (c) { n += c.length || c.byteLength; };
+            plv8.execute("select pgt_load_chunk(c, encode(sha256(c), 'hex')) from (select chunk || ''::bytea as c from " +
+              "(select chunk from big order by idx offset 0) a offset 0) b");
+            delete globalThis.__pgt2_sink; return n $$""")
+        assert one(c, "select pg_temp.run()") == n * 2 ** 24
+        assert one(c, peak) - before < n * 16 / 2   # MB
+
+
+def test_old_models_are_dropped_before_the_new_one_loads(db):
+    """A session that crosses the upgrade must not hold both in memory."""
+    with session(db) as c:
+        c.execute("""create function pg_temp.set_old() returns void language plv8 as
+                     $$ globalThis.__pgt = { some: 1 } $$;
+                     create function pg_temp.has_old() returns bool language plv8 as
+                     $$ return Object.keys(globalThis.__pgt || {}).length > 0 $$""")
+        c.execute("select pg_temp.set_old()")
+        assert one(c, "select pg_temp.has_old()")
+        c.execute("delete from pgt_rest")
+        with pytest.raises(psycopg.Error, match="is damaged"):
+            c.execute("select pgt_load(%s)", (KEY,))
+        assert not one(c, "select pg_temp.has_old()")
+
+
+def test_old_function_that_runs_during_the_upgrade_gets_a_clear_error(db):
+    """pgt_tokenize of 0.3.3 calls pgt_load by name and gets the new one."""
+    with open(OLD_SQL, encoding="utf-8") as f:
+        sql = f.read()
+    start = sql.index("CREATE OR REPLACE FUNCTION pgt_tokenize(")
+    old = sql[start:sql.index("$js$;", start) + 5].replace(" pgt_tokenize(", " pg_temp.old_tokenize(")
+    with session(db) as c:
+        c.execute(old)
+        for _ in range(2):
+            with pytest.raises(psycopg.Error, match="replaced while this call was running"):
+                c.execute("select pg_temp.old_tokenize(%s, 'some text')", (KEY,))
+        assert_good(c)
+
+
+def test_tokenizer_function_called_by_an_old_one(db):
+    """pgt_tokenize of 0.3.3, running while the upgrade is committed, has the
+    model in the old cache and then calls the new pgt_tok_* function."""
+    with session(db) as c:
+        kinds = [r[0] for r in c.execute("select kind from pgt_vocab where key=%s", (KEY,))]
+        function = "pgt_tok_spm" if "spm" in kinds else "pgt_tok_wordpiece"
+        assert one(c, f"select {function}(%s, %s)", KEY, refs()[0]["text"]) == refs()[0]["ids"]
+
+
+def test_sql_ascii_database():
+    name = _new_db(options="encoding 'SQL_ASCII' locale 'C'")
+    try:
+        dsn = conninfo.make_conninfo(_dsn(name), client_encoding="UTF8")
+        load(KEY, dsn=dsn)
+        with session(dsn) as c:
+            for ref in refs()[::9]:
+                assert_good(c, ref)
+    finally:
+        _admin(f"drop database {name} with (force)")
 
 
 def test_pgt_load_notices_a_new_version(db):
@@ -363,11 +596,8 @@ def test_selftest_selection():
 def test_skip_weights_compares_stored_weights(db):
     load(KEY, dsn=db, skip_weights=True)
     with session(db) as c:
-        meta = one(c, "select meta from pgt_model where key=%s", KEY)
-        # one byte of a word row the self-test does not use
-        used = {i for t in meta["selftest"] for i in t["ids"]}
-        row = meta["word_bytes"] // meta["V"]
-        _overwrite(c, "pgt_word", next(i for i in range(meta["V"]) if i not in used) * row, b"\x55")
+        damage_unused_word_row(c, one(c, "select meta from pgt_model where key=%s", KEY))
+        sign_stored(c)
         one(c, "select pgt_load(%s)", KEY)  # the self-test alone cannot see it
     with pytest.raises(LoadError, match="pgt_word differ"):
         load(KEY, dsn=db, skip_weights=True)
@@ -391,13 +621,30 @@ def _edit_json(path, change):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def _damage_file(art, name, offset):
+    with open(art / f"{KEY}_{name}", "r+b") as f:
+        f.seek(offset)
+        f.write(b"\x55\x55\x55")
+
+
+def _cut_refs(art):
+    _edit_json(art / f"{KEY}_refs.json", lambda r: r[:40])
+    sign_artifacts(art)
+
+
 @pytest.mark.parametrize("break_it, message", [
     (lambda a: (a / f"{KEY}_word.bin").unlink(), "missing artifact"),
     (lambda a: os.truncate(a / f"{KEY}_rest.bin", 1000), "has 1000 bytes"),
     (lambda a: (a / f"{KEY}.wasm").write_bytes(b"\0asm\1\0\0\0"), "does not export"),
     (lambda a: _edit_json(a / f"{KEY}_meta.json", lambda m: m.pop("format") and None), "format 1"),
-    (lambda a: _edit_json(a / f"{KEY}_refs.json", lambda r: r[:40]), "decomposed accents"),
-], ids=["no-weights", "short-weights", "wasm-exports", "old-format", "no-decomposed-text"])
+    (_cut_refs, "decomposed accents"),
+    # same size, and outside what the self-test uses: positions from 32 on
+    (lambda a: _damage_file(a, "rest.bin", 4 * 384 * 40), "rest.bin is damaged"),
+    (lambda a: _damage_file(a, "word.bin", 5_000_000), "word.bin is damaged"),
+    (lambda a: _edit_json(a / f"{KEY}_refs.json", lambda r: r[:-1]), "refs.json is damaged"),
+    (lambda a: _edit_json(a / f"{KEY}_meta.json", lambda m: m.pop("files") and None), "has no files"),
+], ids=["no-weights", "short-weights", "wasm-exports", "old-format", "no-decomposed-text",
+        "damaged-weights", "damaged-words", "damaged-refs", "no-checksums"])
 def test_bad_artifacts_stop_before_the_database(art, break_it, message):
     break_it(art)
     with pytest.raises(LoadError, match=message):

@@ -44,12 +44,16 @@ vectors point the same way, which is the comparison retrieval ranking is
 built on) with exact tokenizer id match, verified on a multilingual
 reference corpus plus an adversarial Unicode suite (emoji, CJK, zero-width
 and bidi characters, ligatures). `pg-transformers verify` reruns that proof
-against your database, and `pgt_load` runs a short self-test in each session:
-a model with wrong token ids or a wrong embedding raises an error and cannot
-be used. Each model also has an int8 variant (weights
-compressed to 8-bit integers) that trades exact parity (cosine still at or
-above 0.996) for a 3x smaller memory footprint and the highest throughput
-of the set, up to 2x fp32; the benchmarks below have the numbers.
+against your database. In each session `pgt_load` checks everything it reads
+against the sha256 recorded when the model was loaded, and then runs a
+self-test on two or three short texts: their token ids must equal
+HuggingFace's and their embeddings must match PyTorch's. If either check
+fails it raises an error and the model cannot be used. The self-test covers
+only those texts; `verify` is the full comparison. Each model also has an
+int8 variant (weights compressed to 8-bit integers) that trades exact parity
+(cosine still at or above 0.996) for a 3x smaller memory footprint and the
+highest throughput of the set, up to 2x fp32; the benchmarks below have the
+numbers.
 
 ## Models
 
@@ -100,8 +104,14 @@ around. Three rules make it safe:
   models.
 - The outside pipeline must use the standard sentence-transformers
   conventions: the HF tokenizer, the model's own pooling (CLS for bge-m3,
-  mean for the others), L2 normalization. This port reproduces those
-  exactly, so if the spaces diverge, the difference is on the other side.
+  mean for the others), L2 normalization. The tokenizer to match is
+  `AutoTokenizer` from transformers 5 or later. For `bge-m3` and
+  `multilingual-e5-small`, a runtime that reads the published
+  `tokenizer.json` directly gets one more token when a text ends in a space
+  or a newline, and so another embedding (cosine about 0.98 on two short
+  texts with `multilingual-e5-small`). Remove whitespace from the end of the
+  texts on both sides, and compare the token ids of a few texts with
+  `pgt_tokenize` before you mix vectors.
 - Pick the wasm variant by how sensitive your ranking is. The fp32
   kernels deviate from the PyTorch vectors by about 0.1 degree (cosine
   0.999999), less than typical GPU fp16 noise; mix them freely. The int8
@@ -303,7 +313,7 @@ queries that find them.
   dot products) that `pgt_load` picks automatically when the session's V8
   validates the feature (plv8 3.2.x / V8 11.4+).
 - `sql/pg_transformers.sql` holds the loader and tokenizers. The loader
-  streams weight chunks from tables into wasm memory via a cursor; tokenizers
+  copies weight chunks from tables into wasm memory one at a time; tokenizers
   (WordPiece and sentencepiece-unigram Viterbi) run in plv8 JavaScript with
   Unicode normalization shipped as precomputed data, since plv8's reduced ICU
   has no working `String.normalize`.

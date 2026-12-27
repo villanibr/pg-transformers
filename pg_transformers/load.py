@@ -7,14 +7,16 @@ the artifacts (no ML deps).
 
 What a load guarantees:
 
-- The artifacts are checked before the database is touched.
+- The artifacts are checked before the database is touched. Weights, tokenizer
+  data and reference texts must have the sha256 that export wrote in meta.json.
 - Everything happens in ONE transaction, for all the models of the command. If
   any step fails, the database keeps the functions and models it had. The price
   is disk space: old and new rows exist side by side until the commit, and
   vacuum frees the old ones later.
 - Before the commit, the sha256 of every stored chunk is compared with the
   artifact, also with skip_weights, where the weights are the ones already
-  stored.
+  stored. The checksums go into pgt_model.meta, and pgt_load checks every
+  value it reads against them, in every session.
 
 The SQL functions are shared by all models of a database, and the current ones
 refuse models stored in an older format. So a load that would leave such models
@@ -35,7 +37,7 @@ import psycopg
 from . import registry, wasm_check
 
 FORMAT = 2                # meta.format written by export; pgt_load checks it too
-CHUNK = 32 * 1024 * 1024  # bytea chunk size; pgt_load streams these via cursor
+CHUNK = 32 * 1024 * 1024  # bytea chunk size; pgt_load reads one at a time
 SELFTEST_MAX_IDS = 32     # the self-test runs in every session, so keep it short
 
 
@@ -55,7 +57,8 @@ def load(keys, dsn=None, skip_weights=False, allow_stale_models=False):
         _check_stale(cur, keys, allow_stale_models)
         for m in models:
             _store(cur, m, skip_weights)
-            _check_stored(cur, m)
+            _check_stored(cur, m)   # adds the checksums to m.meta
+            cur.execute("update pgt_model set meta=%s where key=%s", (_dump(m.meta), m.key))
             try:
                 cur.execute("select pgt_load(%s)", (m.key,))
             except psycopg.Error as e:
@@ -107,11 +110,12 @@ class _Artifacts:
             self.wasm_relaxed = (self._wasm(relaxed)
                                  if os.path.exists(self.path(relaxed)) else None)
             self.vocab = {kind: self._read(name) for kind, name in vocab_files(key, self.meta)}
-            for data in self.vocab.values():
-                json.loads(data)
             self.weights = {"pgt_rest": self.path(f"{key}_rest.bin"),
                             "pgt_word": self.path(f"{key}_word.bin")}
             self._check_sizes()
+            self._check_files()
+            for data in self.vocab.values():
+                json.loads(data)
             refs = json.loads(self._read(f"{key}_refs.json"))
             self.chunks = {t: _file_hashes(p) for t, p in self.weights.items()}
         except FileNotFoundError as e:
@@ -140,10 +144,10 @@ class _Artifacts:
             raise LoadError(
                 f"{self.key}: the artifacts are in format {self.meta.get('format', 1)}, this "
                 f"version needs format {FORMAT}; run pg-transformers export {self.key} again")
-        lost = [k for k in ("V", "H", "maxn", "pos_offset", "tokenizer", "word_bytes", "rest_bytes", "qw_bytes")
-                if k not in self.meta]
+        lost = [k for k in ("V", "H", "maxn", "pos_offset", "tokenizer", "word_bytes", "rest_bytes", "qw_bytes",
+                            "files") if k not in self.meta]
         if lost:
-            raise ValueError(f"meta.json has no {', '.join(lost)}")
+            raise ValueError(f"meta.json has no {', '.join(lost)}; run pg-transformers export {self.key} again")
 
     def _check_sizes(self):
         want = {"pgt_word": self.meta["word_bytes"],
@@ -153,20 +157,40 @@ class _Artifacts:
             if size != want[table]:
                 raise ValueError(f"{path} has {size} bytes, meta.json says {want[table]}")
 
+    def _check_files(self):
+        """The self-test covers a small part of the weights, so a damaged copy
+        has to be found here."""
+        for name in artifact_files(self.meta):
+            path = self.path(f"{self.key}_{name}")
+            with open(path, "rb") as f:
+                got = hashlib.file_digest(f, "sha256").hexdigest()
+            if got != self.meta["files"].get(name):
+                raise ValueError(f"{path} is damaged: its sha256 is not the one that export "
+                                 f"recorded in meta.json; copy it or export {self.key} again")
+
     def _digest(self):
         """Changes when anything stored for the model changes, so pgt_load can
         tell a cached copy from the stored one."""
-        parts = [json.dumps(self.meta, sort_keys=True), _sha(self.wasm),
+        parts = [_dump(self.meta, sort_keys=True), _sha(self.wasm),
                  _sha(self.wasm_relaxed), sorted((k, _sha(v)) for k, v in self.vocab.items()),
                  self.chunks]
         return _sha(json.dumps(parts, sort_keys=True))
 
 
+def vocab_kinds(meta):
+    return ("spm", "nfkc") if meta["tokenizer"] == "spm" else ("wordpiece",)
+
+
 def vocab_files(key, meta):
     """(pgt_vocab.kind, artifact file) for each tokenizer data file."""
-    if meta["tokenizer"] == "spm":
-        return [("spm", f"{key}_spm.json"), ("nfkc", f"{key}_nfkc.json")]
-    return [("wordpiece", f"{key}_wordpiece.json")]
+    return [(kind, f"{key}_{kind}.json") for kind in vocab_kinds(meta)]
+
+
+def artifact_files(meta):
+    """The files whose sha256 export records in meta["files"], without the
+    "{key}_" in front. The wasm is not among them, because
+    kernel/build.sh makes it, often after the export."""
+    return ["word.bin", "rest.bin", "refs.json"] + [f"{kind}.json" for kind in vocab_kinds(meta)]
 
 
 def _check_stale(cur, keys, allow):
@@ -187,7 +211,7 @@ def _check_stale(cur, keys, allow):
 def _store(cur, m, skip_weights):
     cur.execute("delete from pgt_model where key=%s", (m.key,))
     cur.execute("insert into pgt_model (key, wasm, meta, wasm_relaxed) values (%s,%b,%s,%b)",
-                (m.key, m.wasm, json.dumps(m.meta), m.wasm_relaxed))
+                (m.key, m.wasm, _dump(m.meta), m.wasm_relaxed))
     cur.execute("delete from pgt_vocab where key=%s", (m.key,))
     for kind, data in m.vocab.items():
         cur.execute("insert into pgt_vocab (key, kind, data) values (%s,%s,%s)",
@@ -206,18 +230,22 @@ def _store(cur, m, skip_weights):
 
 
 def _check_stored(cur, m):
-    """Compare what the database holds with the artifacts, chunk by chunk."""
+    """Compare what the database holds with the artifacts, chunk by chunk, and
+    keep the checksums, cut as stored, in m.meta["sha256"] for pgt_load."""
+    sums = {"wasm": _sha(m.wasm), "wasm_relaxed": _sha(m.wasm_relaxed),
+            "vocab": {k: _sha(v) for k, v in m.vocab.items()}}
     cur.execute("select sha256(wasm), sha256(wasm_relaxed) from pgt_model where key=%s", (m.key,))
     bad = [name for name, got, want in zip(("wasm", "relaxed wasm"), cur.fetchone(),
-                                           (m.wasm, m.wasm_relaxed)) if _hex(got) != _sha(want)]
+                                           (sums["wasm"], sums["wasm_relaxed"])) if _hex(got) != want]
     cur.execute("select kind, sha256(convert_to(data, 'UTF8')) from pgt_vocab where key=%s",
                 (m.key,))
-    if {k: _hex(h) for k, h in cur.fetchall()} != {k: _sha(v) for k, v in m.vocab.items()}:
+    if {k: _hex(h) for k, h in cur.fetchall()} != sums["vocab"]:
         bad.append("tokenizer data")
     for table, path in m.weights.items():
         cur.execute(f"select octet_length(chunk), sha256(chunk) from {table} "
                     f"where key=%s order by idx", (m.key,))
         stored = [(size, _hex(h)) for size, h in cur.fetchall()]
+        sums[table] = [h for _, h in stored]
         if stored == m.chunks[table]:
             continue
         # weights stored earlier may be cut at other sizes; hash the file the same way
@@ -227,6 +255,7 @@ def _check_stored(cur, m):
     if bad:
         raise LoadError(f"{m.key}: the stored {', '.join(bad)} differ from the artifacts"
                         + ("; load without --skip-weights" if {*bad} & {*m.weights} else ""))
+    m.meta["sha256"] = sums
 
 
 def _file_hashes(path, sizes=None):
@@ -241,6 +270,11 @@ def _file_hashes(path, sizes=None):
                 data = f.read(size)
                 out.append((len(data), _sha(data)))
     return out
+
+
+def _dump(meta, **options):
+    # plain UTF-8: a database in SQL_ASCII refuses \u escapes in jsonb
+    return json.dumps(meta, ensure_ascii=False, **options)
 
 
 def _sha(data):

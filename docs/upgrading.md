@@ -15,8 +15,16 @@ have to be recomputed too.
   used to differ: some punctuation, symbols, control characters and scripts,
   decomposed accents (a letter plus a combining mark), and special tokens such
   as `[SEP]` or `<s>` written in the text.
-- `pgt_load` runs a self-test before a model can be used, and raises an error
-  when the token ids or the embeddings are wrong.
+- `pgt_load` compares everything it reads with the sha256 recorded when the
+  model was loaded, and raises an error on a difference. It then embeds two or
+  three short texts and raises an error when their token ids or embeddings are
+  wrong. The checksums make the first call of a session slower: about 0.5 s
+  more for `bge-m3` and 0.05 s for the small models on a laptop.
+- `export` records the sha256 of the files it writes, and `load` refuses files
+  that changed since.
+- A cancel or `statement_timeout` during `pgt_load` no longer crashes the
+  server. With older releases, the next call in that session could end every
+  session of the server.
 - `pgt_embed_ids` raises an error on NULL, an empty array, ids outside the
   vocabulary, and more ids than the model takes. It used to cut long arrays
   silently. `pgt_embed` still shortens long texts, as HuggingFace does.
@@ -66,6 +74,9 @@ new weights are both on disk, so have free space for a second copy. To avoid
 that, pass `--skip-weights`: it keeps the stored weights if they are identical
 to the exported ones, and stops with an error if not.
 
+0.4 adds two functions that `pgt_load` calls, `pgt_parse_vocab` and
+`pgt_load_chunk`. `load` lets every role that can run `pgt_load` run them too.
+
 The SQL functions are shared by all models in the database. If you leave out
 an installed model, `load` stops and lists it. `--allow-stale-models` loads
 anyway; the models it lists then raise an error on every call until you load
@@ -75,7 +86,10 @@ them again.
 
 Reconnect the sessions that use the models, or recycle the connection pool.
 The new functions do not use what a session loaded with the old ones: a
-session that stays open loads the new model on its next call.
+session that stays open drops its old models and loads the new one on its next
+call. A call that is running at the moment of the upgrade can fail with "the
+pg-transformers functions were replaced while this call was running". Run it
+again.
 
 This is different when you load a model again later, with 0.4 already
 installed: an open session keeps the copy it has until it reconnects or calls

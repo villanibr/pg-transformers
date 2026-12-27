@@ -25,6 +25,7 @@ ports without code changes.
    exporter validates every dim against the real config and fails loudly.
    An optional `revision` (a HuggingFace commit) fixes the version to export;
    without it the exporter takes the newest one and records it in the meta.
+   Offline, it takes the one in the HuggingFace cache.
 
 2. Build and convert:
 

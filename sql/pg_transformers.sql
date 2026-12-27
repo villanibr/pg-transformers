@@ -16,7 +16,7 @@
 -- nothing to change: other sessions read these tables until the commit.
 --
 -- Loaded models are cached per session in globalThis.__pgt2[key]:
---   { ex, meta, vocab, kind, flavor }
+--   { ex, meta, vocab, kind, flavor, bytes }
 -- Releases before 0.4 used globalThis.__pgt. The new name keeps these
 -- functions away from entries the old ones cached in an open session.
 
@@ -43,110 +43,168 @@ DROP FUNCTION IF EXISTS pgt_load(text);
 -- into JavaScript objects. Before the model becomes usable it must pass its
 -- self-test: the texts in meta.selftest have to give the same token ids as the
 -- HuggingFace tokenizer, and an embedding within meta.min_cosine of PyTorch's.
+-- Everything it reads must also have the sha256 that the load recorded in
+-- meta.sha256, because the texts use only a small part of the weights.
 -- Anything else is an error, and a copy that was already loaded stays in use.
 -- Calling it again is cheap; it reloads only when the stored model changed
 -- (meta.digest) or another flavor is asked for.
 CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS text LANGUAGE plv8 AS $js$
-  var FORMAT = 2;
+  var FORMAT = 2, CANCELED = '57014';   // SQLSTATE of a cancel or statement_timeout
   var cache = globalThis.__pgt2 = globalThis.__pgt2 || {};
   if (flavor && flavor !== 'relaxed' && flavor !== 'baseline')
     plv8.elog(ERROR, "unknown flavor '" + flavor + "'; use 'relaxed' or 'baseline'");
-  var metaRow = plv8.execute("select meta from pgt_model where key=$1", [mkey])[0];
-  if (!metaRow)
-    plv8.elog(ERROR, "no model '" + mkey + "' in pgt_model; store it with: pg-transformers load " + mkey);
-  var meta = metaRow.meta || {};
-  if (meta.format !== FORMAT)
-    plv8.elog(ERROR, "model '" + mkey + "' is stored in format " + (meta.format || 1) +
-      ", these functions need format " + FORMAT + "; export and load it again: pg-transformers export " +
-      mkey + " && pg-transformers load " + mkey);
-  var cached = cache[mkey];
-  if (cached && cached.meta.digest === meta.digest && (!flavor || cached.flavor === flavor))
-    return 'already loaded (' + cached.flavor + ')';
-  var tests = meta.selftest;
-  if (!Array.isArray(tests) || tests.length < 2 || !(meta.min_cosine > 0 && meta.min_cosine <= 1))
-    plv8.elog(ERROR, "model '" + mkey + "' is stored without a self-test; load it again: pg-transformers load " + mkey);
-  var t0 = Date.now();
-  var u8 = function (b) { return (b instanceof Uint8Array) ? b : new Uint8Array(b); };
-  var row = plv8.execute(
-    "select wasm, wasm_relaxed from pgt_model where key=$1", [mkey])[0];
-  // does this V8 validate relaxed SIMD? (60-byte probe: f32x4.relaxed_madd)
-  var probe = [0x00,0x61,0x73,0x6d,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0,
-               0x0a,0x3e,1,0x3c,0,
-               0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-               0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-               0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-               0xfd,0x85,0x02, 0x1a, 0x0b];
-  var relaxedOk = WebAssembly.validate(new Uint8Array(probe));
-  // On x86 the relaxed int8 dot is a bad deal: V8's optimizing compiler
-  // lowers the 3-dot chain slower than the baseline i16 path, and its
-  // baseline compiler (which runs the first calls of a session) gets the
-  // signed x unsigned operand order wrong, corrupting results until
-  // tier-up. Both verified on Xeon SPR; on Arm (SDOT) relaxed is correct
-  // and much faster. So quantized kernels auto-pick relaxed only on Arm;
-  // fp32 kernels (FMA) benefit everywhere.
-  var isArm = /aarch64|arm64/.test(plv8.execute("select version()")[0].version);
-  var wantRelaxed = meta.quant ? isArm : true;
-  var use = flavor || ((relaxedOk && row.wasm_relaxed && wantRelaxed) ? 'relaxed' : 'baseline');
-  if (use === 'relaxed' && !row.wasm_relaxed)
-    plv8.elog(ERROR, 'no relaxed-simd wasm stored for ' + mkey);
-  if (use === 'relaxed' && !relaxedOk)
-    plv8.elog(ERROR, "this V8 has no relaxed SIMD; use flavor 'baseline'");
-  var wasm = u8(use === 'relaxed' ? row.wasm_relaxed : row.wasm);
-  var inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
-  var ex = inst.exports;
-
-  var restBytes = ex.n_rest_bytes(), qwBytes = ex.n_qw_bytes(), wordBytes = ex.n_word_bytes();
-  if (ex.hidden() !== meta.H || ex.max_tokens() !== meta.maxn ||
-      wordBytes !== meta.V * meta.H * (meta.quant ? 1 : 4))
-    plv8.elog(ERROR, "the wasm stored for '" + mkey + "' was built for another model; run kernel/build.sh " +
-      mkey + ' and load it again');
-
-  // The word table goes at the end of the initial memory: past every static
-  // and the stack, and the kernel never allocates, so nothing else uses the
-  // pages added here. Do not go back to the linker's __heap_base. Rust 1.97
-  // stopped exporting it, and the table then landed on address 0, over the
-  // weights, with no error.
-  var wordBase = ex.memory.buffer.byteLength;
-  ex.memory.grow(Math.ceil(wordBytes / 65536));
-
-  // Stream chunks ONE AT A TIME via a cursor. plv8.execute() would materialize
-  // every chunk simultaneously (2.2GB for bge-m3) on top of the wasm memory and
-  // OOM V8; a cursor holds only the current chunk. A table's byte stream can
-  // span several destination ranges (int8 models append the quantized linear
-  // weights after the f32 part in pgt_rest); chunks may straddle the boundary.
-  function loadInto(tbl, ranges) {
-    var plan = plv8.prepare("select chunk from " + tbl + " where key=$1 order by idx", ["text"]);
-    var cur = plan.cursor([mkey]);
-    var ri = 0, off = 0, row;
-    while ((row = cur.fetch())) {
-      var c = u8(row.chunk), coff = 0;
-      while (coff < c.length) {
-        while (ri < ranges.length && off === ranges[ri].len) { ri++; off = 0; }
-        if (ri >= ranges.length) plv8.elog(ERROR, tbl + ': more bytes than expected');
-        var take = Math.min(c.length - coff, ranges[ri].len - off);
-        new Uint8Array(ex.memory.buffer, ranges[ri].ptr + off, take).set(c.subarray(coff, coff + take));
-        off += take; coff += take;
-      }
-    }
-    cur.close(); plan.free();
-    while (ri < ranges.length && off === ranges[ri].len) { ri++; off = 0; }
-    if (ri !== ranges.length)
-      plv8.elog(ERROR, tbl + ' incomplete: range ' + ri + ' got ' + off + ' of ' + ranges[ri].len + ' bytes');
+  // Three rules for reading the tables here:
+  // - Never hand plv8 a stored value as it is. A big one is compressed or kept
+  //   out of line, plv8 fetches it while converting it to JavaScript, and a
+  //   cancel or statement_timeout during that fetch leaves V8 broken: the next
+  //   call in the session crashes the whole server. An expression (chunk || '',
+  //   meta::text) makes SQL do the fetching, where a cancel is a plain error.
+  // - No cursors: fetch() has the same problem, even with an expression.
+  // - Do not return weights from a query. plv8 frees no query result before the
+  //   function ends, which for bge-m3 is 2.2GB on top of the wasm memory. SQL
+  //   passes the chunks to pgt_load_chunk instead, and frees each one after it.
+  function storedVersion() {
+    var r = plv8.execute("select xmin::text as version from pgt_model where key=$1", [mkey])[0];
+    return r && r.version;
   }
-  var restRanges = [{ ptr: ex.rest_ptr(), len: restBytes }];
-  if (qwBytes > 0) restRanges.push({ ptr: ex.qw_ptr(), len: qwBytes });
-  loadInto("pgt_rest", restRanges);
-  loadInto("pgt_word", [{ ptr: wordBase, len: wordBytes }]);
-  ex.set_word_base(wordBase);
-  ex.prep();  // int8 kernels precompute weight row sums
 
-  var parsed = plv8.find_function('pgt_parse_vocab')(mkey);
-  var vocab = parsed.vocab, kind = parsed.kind;
+  function readModel(meta) {
+    var sums = meta.sha256;
+    function check(what, got, want) {
+      if (got !== want)
+        plv8.elog(ERROR, 'the stored ' + what + " of '" + mkey + "' is damaged: it differs from the sha256 " +
+          'recorded when it was loaded; load it again: pg-transformers load ' + mkey);
+    }
+    var u8 = function (b) { return (b instanceof Uint8Array) ? b : new Uint8Array(b); };
+    // does this V8 validate relaxed SIMD? (60-byte probe: f32x4.relaxed_madd)
+    var probe = [0x00,0x61,0x73,0x6d,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0,
+                 0x0a,0x3e,1,0x3c,0,
+                 0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                 0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                 0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                 0xfd,0x85,0x02, 0x1a, 0x0b];
+    var relaxedOk = WebAssembly.validate(new Uint8Array(probe));
+    // On x86 the relaxed int8 dot is a bad deal: V8's optimizing compiler
+    // lowers the 3-dot chain slower than the baseline i16 path, and its
+    // baseline compiler (which runs the first calls of a session) gets the
+    // signed x unsigned operand order wrong, corrupting results until
+    // tier-up. Both verified on Xeon SPR; on Arm (SDOT) relaxed is correct
+    // and much faster. So quantized kernels auto-pick relaxed only on Arm;
+    // fp32 kernels (FMA) benefit everywhere.
+    var isArm = /aarch64|arm64/.test(plv8.execute("select version()")[0].version);
+    var wantRelaxed = meta.quant ? isArm : true;
+    var use = flavor || ((relaxedOk && sums.wasm_relaxed && wantRelaxed) ? 'relaxed' : 'baseline');
+    if (use === 'relaxed' && !sums.wasm_relaxed)
+      plv8.elog(ERROR, 'no relaxed-simd wasm stored for ' + mkey);
+    if (use === 'relaxed' && !relaxedOk)
+      plv8.elog(ERROR, "this V8 has no relaxed SIMD; use flavor 'baseline'");
+    var column = use === 'relaxed' ? 'wasm_relaxed' : 'wasm';
+    var row = plv8.execute("select " + column + " || ''::bytea as wasm, encode(sha256(" + column +
+      "), 'hex') as sum from pgt_model where key=$1", [mkey])[0];
+    check('kernel', row && row.sum, sums[column]);
+    var inst = new WebAssembly.Instance(new WebAssembly.Module(u8(row.wasm)));
+    var ex = inst.exports;
+
+    var restBytes = ex.n_rest_bytes(), qwBytes = ex.n_qw_bytes(), wordBytes = ex.n_word_bytes();
+    if (ex.hidden() !== meta.H || ex.max_tokens() !== meta.maxn ||
+        wordBytes !== meta.V * meta.H * (meta.quant ? 1 : 4))
+      plv8.elog(ERROR, "the wasm stored for '" + mkey + "' was built for another model; run kernel/build.sh " +
+        mkey + ' and load it again');
+
+    // The word table goes at the end of the initial memory: past every static
+    // and the stack, and the kernel never allocates, so nothing else uses the
+    // pages added here. Do not go back to the linker's __heap_base. Rust 1.97
+    // stopped exporting it, and the table then landed on address 0, over the
+    // weights, with no error.
+    var wordBase = ex.memory.buffer.byteLength;
+    ex.memory.grow(Math.ceil(wordBytes / 65536));
+
+    // Copies a table's chunks, in order, into wasm memory. The byte stream can
+    // span several destination ranges (int8 models append the quantized linear
+    // weights after the f32 part in pgt_rest); chunks may straddle the boundary.
+    function loadInto(tbl, ranges) {
+      var ri = 0, off = 0, n = 0;
+      globalThis.__pgt2_sink = function (chunk, sum) {
+        check(tbl, sum, sums[tbl][n++]);
+        var c = u8(chunk), coff = 0;
+        while (coff < c.length) {
+          while (ri < ranges.length && off === ranges[ri].len) { ri++; off = 0; }
+          if (ri >= ranges.length) plv8.elog(ERROR, tbl + ': more bytes than expected');
+          var take = Math.min(c.length - coff, ranges[ri].len - off);
+          new Uint8Array(ex.memory.buffer, ranges[ri].ptr + off, take).set(c.subarray(coff, coff + take));
+          off += take; coff += take;
+        }
+      };
+      // The inner query sorts references to the chunks, not the chunks. The
+      // middle one reads each chunk once, for both arguments.
+      try {
+        plv8.execute("select pgt_load_chunk(c, encode(sha256(c), 'hex')) from (select chunk || ''::bytea as c from " +
+          "(select chunk from " + tbl + " where key=$1 order by idx offset 0) a offset 0) b", [mkey]);
+      } finally {
+        delete globalThis.__pgt2_sink;
+      }
+      check(tbl, n, sums[tbl].length);
+      while (ri < ranges.length && off === ranges[ri].len) { ri++; off = 0; }
+      if (ri !== ranges.length)
+        plv8.elog(ERROR, tbl + ' incomplete: range ' + ri + ' got ' + off + ' of ' + ranges[ri].len + ' bytes');
+    }
+    var restRanges = [{ ptr: ex.rest_ptr(), len: restBytes }];
+    if (qwBytes > 0) restRanges.push({ ptr: ex.qw_ptr(), len: qwBytes });
+    loadInto("pgt_rest", restRanges);
+    loadInto("pgt_word", [{ ptr: wordBase, len: wordBytes }]);
+    ex.set_word_base(wordBase);
+    ex.prep();  // int8 kernels precompute weight row sums
+
+    var parsed = plv8.find_function('pgt_parse_vocab')(mkey);
+    plv8.execute("select kind, encode(sha256(convert_to(data, 'UTF8')), 'hex') as sum from pgt_vocab where key=$1",
+      [mkey]).forEach(function (r) { check('tokenizer data', r.sum, sums.vocab[r.kind]); });
+    return { ex: ex, meta: meta, vocab: parsed.vocab, kind: parsed.kind, flavor: use,
+             bytes: wordBytes + restBytes + qwBytes };
+  }
+
+  // Another session may commit a new version of the model between two of the
+  // queries, and the parts would then come from different versions. Every load
+  // writes a new pgt_model row, so its xmin tells; start over when it changed.
+  var t0 = Date.now(), loaded, meta, problem;
+  for (var attempt = 1; ; attempt++) {
+    var row = plv8.execute("select xmin::text as version, meta::text as meta from pgt_model where key=$1", [mkey])[0];
+    if (!row)
+      plv8.elog(ERROR, "no model '" + mkey + "' in pgt_model; store it with: pg-transformers load " + mkey);
+    meta = JSON.parse(row.meta) || {};
+    if (meta.format !== FORMAT)
+      plv8.elog(ERROR, "model '" + mkey + "' is stored in format " + (meta.format || 1) +
+        ", these functions need format " + FORMAT + "; export and load it again: pg-transformers export " +
+        mkey + " && pg-transformers load " + mkey);
+    var cached = cache[mkey];
+    if (cached && cached.meta.digest === meta.digest && (!flavor || cached.flavor === flavor))
+      return 'already loaded (' + cached.flavor + ')';
+    var tests = meta.selftest;
+    if (!Array.isArray(tests) || tests.length < 2 || !(meta.min_cosine > 0 && meta.min_cosine <= 1) || !meta.sha256)
+      plv8.elog(ERROR, "model '" + mkey + "' is stored without a self-test or checksums; load it again: " +
+        'pg-transformers load ' + mkey);
+
+    // Releases before 0.4 kept their models in globalThis.__pgt, which nothing
+    // here reads. Drop them first, or the session holds two models at once.
+    // Only an old function that was running during the upgrade still looks
+    // there; without this it would fail with an obscure TypeError.
+    globalThis.__pgt = new Proxy({}, { get: function () {
+      throw new Error('the pg-transformers functions were replaced while this call was running; ' +
+        'run it again, or reconnect if the error stays');
+    } });
+
+    loaded = problem = null;
+    try { loaded = readModel(meta); } catch (e) { problem = e; }
+    if (problem && problem.sqlerrcode === CANCELED) throw problem;
+    if (storedVersion() === row.version) { if (problem) throw problem; break; }
+    if (attempt === 3)
+      plv8.elog(ERROR, "model '" + mkey + "' was replaced " + attempt + ' times while it was being loaded; try again');
+  }
+  var use = loaded.flavor, kind = loaded.kind;
 
   // Self-test under a temporary key, through the same functions that serve
   // queries. The model is published under its own key only if it passes.
   var candidate = mkey + '#candidate';
-  cache[candidate] = { ex: ex, meta: meta, vocab: vocab, kind: kind, flavor: use };
+  cache[candidate] = loaded;
   try {
     var tokenize = plv8.find_function(kind === 'spm' ? 'pgt_tok_spm' : 'pgt_tok_wordpiece');
     var embedIds = plv8.find_function('pgt_embed_ids');
@@ -170,10 +228,16 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
   } finally {
     delete cache[candidate];
   }
-  delete globalThis.__pgt;   // models cached by releases before 0.4; frees their memory
-  return 'loaded ' + mkey + ' (' + kind + ', ' + (wordBytes + restBytes + qwBytes) +
+  return 'loaded ' + mkey + ' (' + kind + ', ' + loaded.bytes +
          ' weight bytes, ' + (use === 'relaxed' ? 'relaxed-simd' : 'simd128') +
          ') in ' + (Date.now() - t0) + 'ms';
+$js$;
+
+-- Internal: pgt_load has SQL call this for every weight chunk; the sink it sets
+-- up copies the chunk into wasm memory.
+CREATE OR REPLACE FUNCTION pgt_load_chunk(chunk bytea, sum text) RETURNS void LANGUAGE plv8 AS $js$
+  if (!globalThis.__pgt2_sink) plv8.elog(ERROR, 'pgt_load_chunk works only inside pgt_load');
+  globalThis.__pgt2_sink(chunk, sum);
 $js$;
 
 -- Internal: reads a model's pgt_vocab rows and builds the lookup tables the
@@ -185,7 +249,8 @@ $js$;
 -- use nothing else for character properties: plv8's reduced ICU has no working
 -- String.normalize, non-ASCII toLowerCase or Unicode regex classes.
 CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8 AS $js$
-  var rows = plv8.execute("select kind, data from pgt_vocab where key=$1", [mkey]), D = {};
+  // data || '': see the rules for reading tables in pgt_load
+  var rows = plv8.execute("select kind, data || '' as data from pgt_vocab where key=$1", [mkey]), D = {};
   for (var i = 0; i < rows.length; i++) {
     var d = JSON.parse(rows[i].data);
     if (d.format !== 2)
@@ -272,9 +337,31 @@ CREATE OR REPLACE FUNCTION pgt_parse_vocab(mkey text) RETURNS json LANGUAGE plv8
   plv8.elog(ERROR, "no tokenizer data for '" + mkey + "' in pgt_vocab; load it with: pg-transformers load " + mkey);
 $js$;
 
+-- These two are new in 0.4. Where the default privileges give PUBLIC no EXECUTE,
+-- an upgrade would leave roles that can run pgt_load without them, so give them
+-- to everyone who has pgt_load.
+DO $$ DECLARE r record; BEGIN
+  FOR r IN
+    WITH rights AS (
+      SELECT p.oid::regprocedure AS fn, a.grantee
+      FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+      WHERE a.privilege_type = 'EXECUTE')
+    SELECT n.fn, l.grantee
+    FROM rights l, unnest(ARRAY['pgt_load_chunk(bytea,text)', 'pgt_parse_vocab(text)']::regprocedure[]) n(fn)
+    WHERE l.fn = 'pgt_load(text,text)'::regprocedure
+    EXCEPT SELECT fn, grantee FROM rights
+  LOOP
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', r.fn,
+      CASE r.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END);
+  END LOOP;
+END $$;
+
 -- WordPiece (BERT), cased or uncased. Port of the HF BertNormalizer,
 -- BertPreTokenizer and WordPiece model. Returns int[] ids.
 CREATE OR REPLACE FUNCTION pgt_tok_wordpiece(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
+  // pgt_tokenize has loaded the model, unless it is the one of 0.3 and the upgrade
+  // was committed while it was running
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
   var m = globalThis.__pgt2[mkey], V = m.vocab, MAX = m.meta.maxn - 1;   // room for [SEP]
   var flags = V.flags, map = V.map, order = V.order, sorts = order.size > 0;
   // same numbers as in pg_transformers/maps.py
@@ -360,6 +447,7 @@ $js$;
 -- is not what sentencepiece itself does: Precompiled normalizer on grapheme
 -- clusters, WhitespaceSplit, Metaspace, then Viterbi on each word.
 CREATE OR REPLACE FUNCTION pgt_tok_spm(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
   var m = globalThis.__pgt2[mkey], V = m.vocab, MAX = m.meta.maxn - 1;   // room for </s>
   var flags = V.flags, map = V.map, pieces = V.ids, scores = V.scores;
   // same numbers as in pg_transformers/maps.py; SPACE is added by pgt_parse_vocab

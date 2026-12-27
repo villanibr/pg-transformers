@@ -8,7 +8,8 @@ Writes to artifacts/:
                     For quant="int8" the f32 part holds scales+biases+LN and
                     the int8 linear weights are appended after it (the QW
                     region); the loader splits by the kernel's byte counts.
-  {key}_meta.json   dims + pooling + tokenizer flags
+  {key}_meta.json   dims + pooling + tokenizer flags, and the sha256 of the
+                    other files here except the wasm; load checks them
   {key}_refs.json   reference texts with HF token ids + ground-truth embeddings
   {key}_wordpiece.json, or {key}_spm.json + {key}_nfkc.json
                     tokenizer data for the plv8 side (see tokenizer_data.py)
@@ -19,13 +20,14 @@ together with the version of the tokenizers library. The tokenizer data is
 measured from that library, so its version is part of the result.
 Needs the heavy deps: pip install 'pg-transformers[export]'.
 """
+import hashlib
 import json
 import os
-import shutil
 
 import numpy as np
 
 from . import registry, tokenizer_data
+from .load import artifact_files, vocab_kinds
 from .reference_texts import build as build_texts
 
 
@@ -33,8 +35,10 @@ def _revision(m):
     """The commit to export: `revision` in models.toml, else the current main."""
     if m.get("revision"):
         return m["revision"]
-    from huggingface_hub import HfApi
-    return HfApi().model_info(m["hf_id"]).sha
+    # A download and not a question to the API: it works offline too, with what
+    # is in the cache. The path is .../snapshots/<commit>/config.json.
+    from huggingface_hub import hf_hub_download
+    return os.path.basename(os.path.dirname(hf_hub_download(m["hf_id"], "config.json")))
 
 
 def export(key):
@@ -71,12 +75,26 @@ def export(key):
     print(f"  V={V} H={H} L={L} I={I} P={P} pool={m['pooling']}"
           + (" quant=int8" if quant else ""), flush=True)
 
+    # meta.json is written last: while it is missing, nothing here is usable
+    meta_path = os.path.join(out_dir, f"{key}_meta.json")
+    if os.path.exists(meta_path):
+        os.remove(meta_path)
+    files = {}   # name -> sha256 of what we meant to write
+
+    def write(name, *parts):
+        digest = hashlib.sha256()
+        with open(os.path.join(out_dir, f"{key}_{name}"), "wb") as f:
+            for part in parts:
+                f.write(part)
+                digest.update(part)
+        files[name] = digest.hexdigest()
+
     word = sd["embeddings.word_embeddings.weight"]
     if quant:
         qword, wscale = _quant_rows(word)
-        qword.tofile(os.path.join(out_dir, f"{key}_word.bin"))
+        write("word.bin", _bytes(qword))
     else:
-        word.tofile(os.path.join(out_dir, f"{key}_word.bin"))
+        write("word.bin", _bytes(word))
 
     parts, qparts = [], []
     def add(name, shape):
@@ -121,9 +139,7 @@ def export(key):
             add(p + "output.LayerNorm.weight", (H,)); add(p + "output.LayerNorm.bias", (H,))
     rest = np.concatenate(parts).astype(np.float32)
     qw = np.concatenate(qparts) if qparts else np.zeros(0, dtype=np.int8)
-    with open(os.path.join(out_dir, f"{key}_rest.bin"), "wb") as f:
-        f.write(rest.tobytes())
-        f.write(qw.tobytes())
+    write("rest.bin", _bytes(rest), _bytes(qw))
     word_bytes = V * H * (1 if quant else 4)
     print(f"  word {word_bytes/1e6:.0f}MB + rest {rest.size*4/1e6:.0f}MB"
           + (f" + qw {qw.size/1e6:.0f}MB" if quant else ""), flush=True)
@@ -133,19 +149,21 @@ def export(key):
             "maxn": maxn, "pos_offset": pos_off, "pool_cls": m["pooling"] == "cls",
             "tokenizer": m["tokenizer"], "quant": m.get("quant"),
             "word_bytes": word_bytes, "rest_bytes": int(rest.size) * 4,
-            "qw_bytes": int(qw.size)}
-    # meta.json is written last: while it is missing, nothing here is usable
-    meta_path = os.path.join(out_dir, f"{key}_meta.json")
-    if os.path.exists(meta_path):
-        os.remove(meta_path)
-    if m.get("base") and _copy_base_artifacts(key, m["base"], meta, out_dir):
+            "qw_bytes": int(qw.size), "files": files}
+    if m.get("base") and _copy_base_artifacts(m["base"], meta, out_dir, write):
         print(f"  tokenizer/refs artifacts copied from base {m['base']}", flush=True)
     else:
-        _export_vocab(key, m, tok, out_dir)
-        _export_refs(key, st, tok, maxn, out_dir)
+        _export_vocab(key, m, tok, write)
+        _export_refs(key, st, tok, maxn, write)
+    assert sorted(files) == sorted(artifact_files(meta))
     with open(meta_path, "w") as f:
         json.dump(meta, f)
     print("  done", flush=True)
+
+
+def _bytes(a):
+    """The array's memory, without a copy."""
+    return np.ascontiguousarray(a).reshape(-1).view(np.uint8).data
 
 
 def _quant_rows(a):
@@ -156,14 +174,13 @@ def _quant_rows(a):
     return q, scale
 
 
-def _copy_base_artifacts(key, base, meta, out_dir):
+def _copy_base_artifacts(base, meta, out_dir, write):
     """Variant entries share the base model's tokenizer and reference outputs;
     reuse them if the base was exported from the same revision, with the same
-    tokenizers library and data format. Returns False otherwise, so export
-    makes them again."""
-    names = ["_refs.json"] + (["_spm.json", "_nfkc.json"]
-                              if meta["tokenizer"] == "spm" else ["_wordpiece.json"])
-    srcs = [os.path.join(out_dir, base + n) for n in names]
+    tokenizers library and data format, and the files are still what that
+    export wrote. Returns False otherwise, so export makes them again."""
+    names = ["refs.json"] + [f"{kind}.json" for kind in vocab_kinds(meta)]
+    srcs = [os.path.join(out_dir, f"{base}_{n}") for n in names]
     base_meta = os.path.join(out_dir, f"{base}_meta.json")
     if not all(os.path.exists(s) for s in srcs + [base_meta]):
         return False
@@ -174,24 +191,30 @@ def _copy_base_artifacts(key, base, meta, out_dir):
             print(f"  not reusing {base}: its {k} is {have.get(k)}, this export has {meta[k]}",
                   flush=True)
             return False
+    found = {}
     for n, s in zip(names, srcs):
-        shutil.copyfile(s, os.path.join(out_dir, key + n))
+        with open(s, "rb") as f:
+            found[n] = f.read()
+        if hashlib.sha256(found[n]).hexdigest() != have.get("files", {}).get(n):
+            print(f"  not reusing {base}: {s} is not the file its export wrote", flush=True)
+            return False
+    for n, data in found.items():
+        write(n, data)
     return True
 
 
-def _export_vocab(key, m, tok, out_dir):
+def _export_vocab(key, m, tok, write):
     top = max(tok.get_vocab().values())
     if top >= m["vocab_size"]:
         raise SystemExit(f"{key}: the tokenizer makes ids up to {top}, "
                          f"the model has {m['vocab_size']} embeddings")
     print("  measuring the tokenizer library over all code points (up to 1 min)...", flush=True)
     for kind, data in tokenizer_data.rows(tok, m["tokenizer"]).items():
-        with open(os.path.join(out_dir, f"{key}_{kind}.json"), "w", encoding="utf-8") as f:
-            f.write(tokenizer_data.dump(data))
+        write(f"{kind}.json", tokenizer_data.dump(data).encode())
         print(f"  {kind}: {len(data.get('pieces') or data['map'])} entries", flush=True)
 
 
-def _export_refs(key, st, tok, maxn, out_dir):
+def _export_refs(key, st, tok, maxn, write):
     texts = build_texts()
     emb = st.encode(texts, batch_size=16, normalize_embeddings=True,
                     convert_to_numpy=True, show_progress_bar=False)
@@ -203,6 +226,5 @@ def _export_refs(key, st, tok, maxn, out_dir):
         if ids != used:
             raise SystemExit(f"{key}: AutoTokenizer and SentenceTransformer disagree on {t[:60]!r}")
         refs.append({"text": t, "ids": ids, "emb": [round(float(x), 6) for x in e]})
-    json.dump(refs, open(os.path.join(out_dir, f"{key}_refs.json"), "w"),
-              ensure_ascii=False)
+    write("refs.json", json.dumps(refs, ensure_ascii=False).encode())
     print(f"  refs: {len(refs)}, emb dim {emb.shape[1]}", flush=True)
