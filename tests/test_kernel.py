@@ -54,6 +54,11 @@ def tiny(tmp_path_factory):
     root = tmp_path_factory.mktemp("tiny")
     shutil.copytree(os.path.join(ROOT, "kernel"), root / "kernel",
                     ignore=shutil.ignore_patterns("target"))
+    # without the pin cargo uses the default toolchain, which may be another
+    # version and may lack the wasm target
+    shutil.copy(os.path.join(ROOT, "rust-toolchain.toml"), root)
+    rustc = [subprocess.check_output(["rustc", "--version"], cwd=d) for d in (ROOT, root)]
+    assert rustc[0] == rustc[1]
     (root / "pg_transformers").mkdir()
     shutil.copy(os.path.join(ROOT, "pg_transformers", "wasm_check.py"), root / "pg_transformers")
     (root / "models.toml").write_text(REGISTRY)
