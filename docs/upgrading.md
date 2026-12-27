@@ -1,0 +1,98 @@
+# Upgrading a database to 0.4
+
+0.4 changes the kernels, the tokenizer data and the SQL functions together,
+so every model has to be exported and loaded again. Some stored embeddings
+have to be recomputed too.
+
+## What changed
+
+- The kernels no longer depend on the Rust version that built them. With
+  releases up to 0.3.3, a kernel built by Rust 1.97 or later could load
+  without an error and return wrong embeddings: Rust stopped exporting a
+  symbol (`__heap_base`), and the loader then wrote the word table over other
+  weights.
+- The tokenizers follow the HuggingFace fast tokenizer in cases where they
+  used to differ: some punctuation, symbols, control characters and scripts,
+  decomposed accents (a letter plus a combining mark), and special tokens such
+  as `[SEP]` or `<s>` written in the text.
+- `pgt_load` runs a self-test before a model can be used, and raises an error
+  when the token ids or the embeddings are wrong.
+- Models are stored in format 2. The new functions refuse models stored by
+  older releases and ask you to export and load them again.
+
+## 1. Before the upgrade
+
+List the models in the database, and check their kernels:
+
+```sql
+select key, position('__heap_base'::bytea in wasm) > 0 as kernel_ok
+from pgt_model order by key;
+```
+
+`false` means that the stored kernel lacks the symbol. Releases up to 0.3.3
+compute wrong embeddings with it, except for the last commits before 0.4,
+which raise an error instead. `true` covers only the kernel stored
+now. It says nothing about a kernel that was there when you computed older
+embeddings.
+
+If you plan to recompute only the texts whose tokens change (see step 4), save
+the current token ids now, while the old functions are still there. For a
+table `docs` with columns `id` and `body`, embedded with `all-minilm`:
+
+```sql
+create table docs_tokens_before as
+select id, pgt_tokenize('all-minilm', body) as ids from docs
+where body is not null;
+```
+
+## 2. Export and load
+
+```sh
+git pull
+pip install -e '.[export]'
+kernel/build.sh all-minilm bge-m3
+pg-transformers export all-minilm bge-m3
+pg-transformers load all-minilm bge-m3     # every installed model, in one command
+pg-transformers verify all-minilm
+pg-transformers verify bge-m3
+```
+
+`load` runs in one transaction. If anything fails, the database keeps the old
+functions and models, and they still work. Until the commit the old and the
+new weights are both on disk, so have free space for a second copy.
+
+The SQL functions are shared by all models in the database. If you leave out
+an installed model, `load` stops and lists it. `--allow-stale-models` loads
+anyway; the models it lists then raise an error on every call until you load
+them again.
+
+## 3. Reconnect sessions
+
+Reconnect the sessions that use the models, or recycle the connection pool.
+The new functions do not use what a session loaded with the old ones: a
+session that stays open loads the new model on its next call.
+
+## 4. Recompute embeddings
+
+Recompute **all** stored embeddings of a model if either is true:
+
+- the check in step 1 returned `false`;
+- you do not know which Rust version built the kernels that computed them.
+
+If you know that all of those kernels were built by Rust older than 1.97, or
+from a version of this repository that already exported `__heap_base`, only
+the texts whose token ids changed need it. Compare with the table saved in
+step 1:
+
+```sql
+select d.id
+from docs d left join docs_tokens_before b using (id)
+where d.body is not null
+  and b.ids is distinct from pgt_tokenize('all-minilm', d.body);
+```
+
+The query also lists rows added since you saved the ids. If you did not save
+them, recompute everything. Drop
+`docs_tokens_before` when you are done.
+
+Query embeddings need no work, unless your application caches them.

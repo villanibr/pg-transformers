@@ -1,7 +1,7 @@
 # PostgreSQL 17 + plv8 built from source.
 FROM postgres:17-bookworm
 
-ARG PLV8_VERSION=v3.2.4
+ARG PLV8_VERSION=v3.2.5
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential git ca-certificates pkg-config cmake ninja-build \

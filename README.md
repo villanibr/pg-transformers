@@ -44,7 +44,9 @@ vectors point the same way, which is the comparison retrieval ranking is
 built on) with exact tokenizer id match, verified on a multilingual
 reference corpus plus an adversarial Unicode suite (emoji, CJK, zero-width
 and bidi characters, ligatures). `pg-transformers verify` reruns that proof
-against your database. Each model also has an int8 variant (weights
+against your database, and `pgt_load` runs a short self-test in each session:
+a model with wrong token ids or a wrong embedding raises an error and cannot
+be used. Each model also has an int8 variant (weights
 compressed to 8-bit integers) that trades exact parity (cosine still at or
 above 0.996) for a 3x smaller memory footprint and the highest throughput
 of the set, up to 2x fp32; the benchmarks below have the numbers.
@@ -62,7 +64,7 @@ All six registered models are ported and verified end to end in-DB:
 | `serafim-335m` | [serafim-335m-ir](https://huggingface.co/PORTULAN/serafim-335m-portuguese-pt-sentence-encoder-ir) | 335M | 1024 | Portuguese | MIT | exact (76/76) | 1.000000 |
 | `bge-m3` | [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) | 568M | 1024 | 100+ | MIT | exact (76/76) | 1.000000 |
 
-Measured on PostgreSQL 17 + plv8 3.2.4 with the full test suite (`pytest
+Measured with v0.3.3 on PostgreSQL 17 + plv8 3.2.4 with the full test suite (`pytest
 tests/`): exact token-id match on every reference text, end-to-end cosine
 against [sentence-transformers](https://sbert.net) output (worst case
 0.999999), and the
@@ -240,9 +242,11 @@ binaries. That is why a database project needs a local toolchain:
 
 - Python 3.11+
 - [Rust](https://www.rust-lang.org/) with the wasm target: install via
-  [rustup](https://rustup.rs), then `rustup target add wasm32-unknown-unknown`
+  [rustup](https://rustup.rs). `rust-toolchain.toml` pins the version, and
+  rustup downloads it with the wasm target on the first build
 - A PostgreSQL with plv8 3.1+. No server nearby? `docker compose -f
-  docker/compose.yml up -d` builds and starts one on localhost:5432.
+  docker/compose.yml up -d --wait` downloads and starts one (PostgreSQL 17,
+  plv8 3.2.5) on localhost:5432.
 
 ## Quickstart
 
@@ -274,9 +278,19 @@ select pgt_tokenize('all-minilm', 'some text'); -- HF-identical token ids
 ```
 
 Pair with [pgvector](https://github.com/pgvector/pgvector) for indexing and
-similarity search. Weights load once per session and are cached in
+similarity search. `load` runs in one transaction: if it fails, the database
+stays as it was. Weights load once per session and are cached in
 `globalThis`; use a connection pooler (RDS Proxy, pgbouncer in session mode)
 so sessions live long.
+
+## Upgrading from 0.3 or older
+
+Export and load every installed model again, in one `load` command, then
+reconnect your sessions. Models stored by older releases are refused until you
+do. Some stored embeddings have to be recomputed: all of them if you do not
+know which Rust version built the old kernels, otherwise the ones whose token
+ids changed. [docs/upgrading.md](docs/upgrading.md) has the steps and the
+queries that find them.
 
 ## How it works
 
@@ -297,7 +311,8 @@ so sessions live long.
   artifacts into a database, and verifies parity against ground truth.
 - `tests/` re-checks all of it: exact tokenizer parity over the reference
   corpus, kernel numerics, end-to-end cosine, and the adversarial Unicode
-  edge cases.
+  edge cases. `PGT_FULL_SWEEP=1` extends the tokenizer tests to every code
+  point. [docs/ci.md](docs/ci.md) lists what runs on each push and weekly.
 
 ## Adding a model
 

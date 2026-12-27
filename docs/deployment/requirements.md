@@ -29,7 +29,8 @@ PostgreSQL has these, it runs, whoever hosts it:
    - serafim-335m: ~1.5GB (int8 ~0.56GB)
    - bge-m3: ~2.4GB (int8 ~0.79GB)
 4. **Long-lived sessions.** Weights load once per connection (sub-second for
-   small models, a few seconds for bge-m3) and are cached in `globalThis`.
+   small models, a few seconds for bge-m3), followed by a short self-test,
+   and are cached in `globalThis`.
    Use a connection pooler (RDS Proxy, pgbouncer in session mode) so the
    cache is reused.
 
@@ -50,5 +51,7 @@ Notes that apply everywhere:
   anyway.
 - bytea may arrive in JS as `Uint8Array` or `ArrayBuffer` depending on the
   plv8 build; the loader accepts both.
+- `load` replaces a model in one transaction, so an upgrade needs disk space
+  for the old and the new weights until it commits.
 - Storage: weights are stored once in `pgt_word`/`pgt_rest` (TOAST-ed bytea
   chunks); size on disk is roughly the f32 weight bytes.

@@ -39,8 +39,9 @@ ports without code changes.
    ```
 
    `verify` must show exact tokenizer match and end-to-end cosine ~1.0
-   against the PyTorch ground truth. If the tokenizer diverges, `tests/
-   diagnose_spm.py` (for spm models) pinpoints the first divergent pieces.
+   against the PyTorch ground truth. If the tokenizer diverges, `pytest
+   tests/test_edge_cases.py` prints the texts and the ids that differ. Run it
+   once with `PGT_FULL_SWEEP=1` to cover every code point.
 
 4. Open a PR with the registry entry and the verify output. Do not commit
    weights; artifacts stay local (bring-your-own-weights).

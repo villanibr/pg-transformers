@@ -1,53 +1,168 @@
+# Runs on every push with pinned versions (rust-toolchain.toml and
+# .github/constraints.txt). weekly.yml calls it with the newest ones.
 name: ci
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      rust:
+        description: Rust channel; empty uses the pin in rust-toolchain.toml
+        type: string
+        default: ""
+      newest-python-packages:
+        description: Install without .github/constraints.txt
+        type: boolean
+        default: false
+      full-sweep:
+        description: Compare the tokenizers with HuggingFace on every code point
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  packages: read
+
+env:
+  PYTHON: "3.14"
+  # one uncased WordPiece model with both kernels, one cased WordPiece model
+  # and one sentencepiece model
+  MODELS: all-minilm all-minilm-int8 serafim-100m-int8 multilingual-minilm-int8
+  # artifact names must differ between the calls of one weekly run
+  ARTIFACT: ${{ inputs.rust || 'pinned' }}
+  CONSTRAINTS: ${{ !inputs.newest-python-packages && '-c .github/constraints.txt' || '' }}
 
 jobs:
-  kernel:
+  # Kernels for every registered model, and the artifacts of the tested ones.
+  artifacts:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+      - uses: actions/checkout@v7
+      - name: install Rust
+        env:
+          CHANNEL: ${{ inputs.rust }}
+        run: |
+          if [ -n "$CHANNEL" ]; then
+            rustup toolchain install "$CHANNEL" --profile minimal --target wasm32-unknown-unknown
+            echo "RUSTUP_TOOLCHAIN=$CHANNEL" >> "$GITHUB_ENV"
+          else
+            rustup toolchain install   # reads rust-toolchain.toml
+          fi
+      - run: rustc --version
+      - name: Cargo.lock matches Cargo.toml
+        working-directory: kernel
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: build every registered model
         run: kernel/build.sh
-
-  # Full cycle on the smallest model: build a plv8 Postgres, convert
-  # all-MiniLM from HF, load, and require exact parity + edge cases.
-  parity:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
         with:
-          targets: wasm32-unknown-unknown
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON }}
           cache: pip
-      - name: start Postgres + plv8
-        # pull the prebuilt GHCR image; fall back to building plv8 from
-        # source if it isn't available (first run, or after a version bump)
+          cache-dependency-path: |
+            pyproject.toml
+            .github/constraints.txt
+      - name: install Python packages
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker compose -f docker/compose.yml up -d --wait \
-            || docker compose -f docker/compose.yml -f docker/compose.build.yml up -d --wait --build
-      - name: build, export, load
+          # shellcheck disable=SC2086 # CONSTRAINTS is two words or none
+          pip install -e '.[export,test]' $CONSTRAINTS --extra-index-url https://download.pytorch.org/whl/cpu
+          pip list
+      - name: kernel tests outside PostgreSQL
+        run: pytest tests/test_kernel.py -v -ra
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/huggingface
+          key: huggingface-${{ hashFiles('models.toml') }}
+      - name: export
         run: |
-          kernel/build.sh all-minilm all-minilm-int8
-          pip install -e '.[export,test]' --extra-index-url https://download.pytorch.org/whl/cpu
-          pg-transformers export all-minilm all-minilm-int8
-          pg-transformers load all-minilm all-minilm-int8
+          read -ra models <<< "$MODELS"
+          pg-transformers export "${models[@]}"
+      - name: keep the artifacts of the tested models
+        run: |
+          mkdir upload
+          for m in $MODELS; do cp artifacts/"$m"_* artifacts/"$m".wasm artifacts/"$m".relaxed.wasm upload/; done
+          if [ -f artifacts/foldmap.json ]; then cp artifacts/foldmap.json upload/; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-${{ env.ARTIFACT }}
+          path: upload/
+          retention-days: 3
+          if-no-files-found: error
+
+  # The whole suite inside real databases.
+  database:
+    needs: artifacts
+    name: plv8 ${{ matrix.plv8 }} on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { plv8: 3.2.5, tag: 17-3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
+          - { plv8: 3.1.10, tag: 16-3.1.10, arch: x86, runner: ubuntu-latest, fp32: baseline, int8: baseline }
+          # the only place where the int8 models run the relaxed SIMD kernel
+          - { plv8: 3.2.5, tag: 17-3.2.5, arch: arm, runner: ubuntu-24.04-arm, fp32: relaxed, int8: relaxed }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      PGT_PLV8_TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: start PostgreSQL + plv8
+        # no fallback to a source build: that takes about an hour. If the tag
+        # does not exist yet, run the build-image workflow first.
+        run: docker compose -f docker/compose.yml up -d --wait
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/constraints.txt
+      - name: install Python packages
+        run: |
+          # shellcheck disable=SC2086 # CONSTRAINTS is two words or none
+          pip install -e '.[test]' $CONSTRAINTS
+          pip list
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-${{ env.ARTIFACT }}
+          path: artifacts
+      - name: load
+        run: |
+          read -ra models <<< "$MODELS"
+          pg-transformers load "${models[@]}"
           pg-transformers probe
-      - name: parity + edge cases
+      - name: plv8 version and kernel flavors are the expected ones
+        run: |
+          read -ra models <<< "$MODELS"
+          python .github/scripts/check_database.py --plv8 ${{ matrix.plv8 }} \
+            --fp32 ${{ matrix.fp32 }} --int8 ${{ matrix.int8 }} "${models[@]}"
+      - name: test
+        run: PGT_MODELS="${MODELS// /,}" pytest tests/ -v -ra
+      - name: full Unicode sweep
+        if: inputs.full-sweep
+        run: PGT_FULL_SWEEP=1 PGT_MODELS="${MODELS// /,}" pytest tests/test_edge_cases.py -n auto -ra
+      - name: database log
+        if: failure()
+        run: docker compose -f docker/compose.yml logs --tail 200
+
+  # GitHub turns off scheduled workflows in public repositories after 60 days
+  # without repository activity, and new commits do not turn them on again.
+  # See docs/ci.md.
+  weekly-is-on:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: warn when the weekly workflow is disabled
         env:
-          PGT_MODELS: all-minilm,all-minilm-int8
-        run: pytest tests/ -v
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/weekly.yml" --jq .state) || state=unknown
+          echo "weekly.yml: $state"
+          if [ "$state" != active ]; then
+            echo "::warning::weekly.yml is $state. Turn it on with: gh workflow enable weekly.yml"
+          fi
