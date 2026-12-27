@@ -17,6 +17,9 @@ have to be recomputed too.
   as `[SEP]` or `<s>` written in the text.
 - `pgt_load` runs a self-test before a model can be used, and raises an error
   when the token ids or the embeddings are wrong.
+- `pgt_embed_ids` raises an error on NULL, an empty array, ids outside the
+  vocabulary, and more ids than the model takes. It used to cut long arrays
+  silently. `pgt_embed` still shortens long texts, as HuggingFace does.
 - Models are stored in format 2. The new functions refuse models stored by
   older releases and ask you to export and load them again.
 

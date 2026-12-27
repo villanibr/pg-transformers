@@ -27,6 +27,12 @@ worst cases are in the README benchmark tables). int8 models also spend a
 moment in `pgt_load` precomputing weight row sums, part of moving the
 activation zero-point out of the inner loop.
 
+A known limit: a few unusual texts react strongly to small changes of the
+weights. With `bge-m3-int8`, a text that spells out both `<pad>` and `<mask>`
+went down to cosine 0.958. Rounding the same weights to int8 in PyTorch, with
+float activations, gives 0.955 on such a text, so the loss comes from the
+quantization and not from the kernel. The fp32 model has no such loss.
+
 ## Where the word table goes
 
 The kernel has no allocator. Weights, activations and the stack have fixed

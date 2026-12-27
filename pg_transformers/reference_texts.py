@@ -75,8 +75,14 @@ EDGE_STRINGS = [
     "계약은 무효입니다.",
     # line and paragraph separators, zero width space, superscripts
     "um\u2028dois\u2029três\u200bquatro x² + H₂O",
-    # special tokens written in the text get their own id
-    "antes [SEP] depois </s> fim <pad> e <mask> aqui [MASK]",
+    # special tokens written in the text get their own id. <pad> has a text of
+    # its own because bge-m3 is unstable when <pad> and <mask> occur together:
+    # rounding its weights to int8 in PyTorch already moves such a text to
+    # cosine 0.955, so it says nothing about the int8 kernels
+    "antes [SEP] depois </s> fim e <mask> aqui [MASK]",
+    # pad tokens do not count for the positions of XLM-R models (bge-m3); a
+    # kernel that counts them gives cosine 0.90 here
+    "O contrato <pad><pad> foi rescindido por justa causa.",
 ]
 
 

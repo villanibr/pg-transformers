@@ -11,7 +11,8 @@ ports without code changes.
 - Dims: `hidden`, `intermediate` and `hidden/heads` must be multiples of 16
   (the SIMD dot product's unroll). Checked at build time.
 - Tokenizer: WordPiece (cased or uncased) or sentencepiece unigram. A new
-  tokenizer family needs a new plv8 function.
+  tokenizer family needs a new plv8 function. The exporter stops when the
+  tokenizer has a setting that the SQL functions do not implement.
 
 ## Steps
 
@@ -22,6 +23,8 @@ ports without code changes.
    `pos_offset` is 0 for BERT, 2 for RoBERTa-family. `max_tokens` is the
    sentence-transformers `max_seq_length`. Don't worry about typos: the
    exporter validates every dim against the real config and fails loudly.
+   An optional `revision` (a HuggingFace commit) fixes the version to export;
+   without it the exporter takes the newest one and records it in the meta.
 
 2. Build and convert:
 
