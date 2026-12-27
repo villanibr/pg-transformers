@@ -9,6 +9,15 @@
 --   pgt_word(key, idx, chunk bytea)   -- word-embedding table, ordered
 --   pgt_vocab(key, kind text, data text)  -- kind: 'wordpiece'|'spm'|'fold'|'nfkc'
 -- Load a model into the session with pgt_load(key); embed with pgt_embed(key, text).
+--
+-- pg_transformers/load.py runs this file inside the transaction that loads the
+-- models, so keep it free of statements that lock a table when there is
+-- nothing to change: other sessions read these tables until the commit.
+--
+-- Loaded models are cached per session in globalThis.__pgt2[key]:
+--   { ex, meta, vocab, kind, flavor }
+-- Releases before 0.4 used globalThis.__pgt. The new name keeps these
+-- functions away from entries the old ones cached in an open session.
 
 CREATE EXTENSION IF NOT EXISTS plv8;
 
@@ -16,22 +25,49 @@ CREATE TABLE IF NOT EXISTS pgt_model (key text PRIMARY KEY, wasm bytea, meta jso
 CREATE TABLE IF NOT EXISTS pgt_rest (key text, idx int, chunk bytea, PRIMARY KEY (key, idx));
 CREATE TABLE IF NOT EXISTS pgt_word (key text, idx int, chunk bytea, PRIMARY KEY (key, idx));
 CREATE TABLE IF NOT EXISTS pgt_vocab (key text, kind text, data text, PRIMARY KEY (key, kind));
-ALTER TABLE pgt_model ADD COLUMN IF NOT EXISTS wasm_relaxed bytea;
+-- installs older than 0.3 lack this column. ADD COLUMN IF NOT EXISTS would lock
+-- the table even when the column is there, so look first
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'pgt_model'::regclass
+                 AND attname = 'wasm_relaxed' AND NOT attisdropped) THEN
+    ALTER TABLE pgt_model ADD COLUMN wasm_relaxed bytea;
+  END IF;
+END $$;
 
 -- pre-0.3 installs have a one-argument pgt_load; drop it so the call
 -- pgt_load(key) resolves unambiguously to the two-argument form below
 DROP FUNCTION IF EXISTS pgt_load(text);
 
+-- Loads a model into this session: weights into wasm memory, tokenizer data
+-- into JavaScript objects. Before the model becomes usable it must pass its
+-- self-test: the texts in meta.selftest have to give the same token ids as the
+-- HuggingFace tokenizer, and an embedding within meta.min_cosine of PyTorch's.
+-- Anything else is an error, and a copy that was already loaded stays in use.
+-- Calling it again is cheap; it reloads only when the stored model changed
+-- (meta.digest) or another flavor is asked for.
 CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS text LANGUAGE plv8 AS $js$
-  globalThis.__pgt = globalThis.__pgt || {};
-  var cached = globalThis.__pgt[mkey];
-  if (cached && (!flavor || cached.flavor === flavor))
+  var FORMAT = 2;
+  var cache = globalThis.__pgt2 = globalThis.__pgt2 || {};
+  if (flavor && flavor !== 'relaxed' && flavor !== 'baseline')
+    plv8.elog(ERROR, "unknown flavor '" + flavor + "'; use 'relaxed' or 'baseline'");
+  var metaRow = plv8.execute("select meta from pgt_model where key=$1", [mkey])[0];
+  if (!metaRow)
+    plv8.elog(ERROR, "no model '" + mkey + "' in pgt_model; store it with: pg-transformers load " + mkey);
+  var meta = metaRow.meta || {};
+  if (meta.format !== FORMAT)
+    plv8.elog(ERROR, "model '" + mkey + "' is stored in format " + (meta.format || 1) +
+      ", these functions need format " + FORMAT + "; export and load it again: pg-transformers export " +
+      mkey + " && pg-transformers load " + mkey);
+  var cached = cache[mkey];
+  if (cached && cached.meta.digest === meta.digest && (!flavor || cached.flavor === flavor))
     return 'already loaded (' + cached.flavor + ')';
+  var tests = meta.selftest;
+  if (!Array.isArray(tests) || tests.length < 2 || !(meta.min_cosine > 0 && meta.min_cosine <= 1))
+    plv8.elog(ERROR, "model '" + mkey + "' is stored without a self-test; load it again: pg-transformers load " + mkey);
   var t0 = Date.now();
   var u8 = function (b) { return (b instanceof Uint8Array) ? b : new Uint8Array(b); };
   var row = plv8.execute(
-    "select meta, wasm, wasm_relaxed from pgt_model where key=$1", [mkey])[0];
-  var meta = row.meta;
+    "select wasm, wasm_relaxed from pgt_model where key=$1", [mkey])[0];
   // does this V8 validate relaxed SIMD? (60-byte probe: f32x4.relaxed_madd)
   var probe = [0x00,0x61,0x73,0x6d,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0,
                0x0a,0x3e,1,0x3c,0,
@@ -58,20 +94,19 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
   var inst = new WebAssembly.Instance(new WebAssembly.Module(wasm));
   var ex = inst.exports;
 
-  // region sizes in bytes; old (pre-int8) wasm modules exported f32 counts
-  var restBytes = ex.n_rest_bytes ? ex.n_rest_bytes() : ex.n_rest() * 4;
-  var qwBytes = ex.n_qw_bytes ? ex.n_qw_bytes() : 0;
-  var wordBytes = ex.n_word_bytes ? ex.n_word_bytes() : ex.n_word() * 4;
+  var restBytes = ex.n_rest_bytes(), qwBytes = ex.n_qw_bytes(), wordBytes = ex.n_word_bytes();
+  if (ex.hidden() !== meta.H || ex.max_tokens() !== meta.maxn ||
+      wordBytes !== meta.V * meta.H * (meta.quant ? 1 : 4))
+    plv8.elog(ERROR, "the wasm stored for '" + mkey + "' was built for another model; run kernel/build.sh " +
+      mkey + ' and load it again');
 
-  // grow memory to fit static regions + dynamically-placed word table
-  var heapBase = ex.__heap_base ? ex.__heap_base.value : ex.__heap_base;
-  // without it the word table would land on address 0, over the static weights
-  if (!(heapBase > 0))
-    plv8.elog(ERROR, 'the wasm for ' + mkey + ' does not export __heap_base; rebuild it with kernel/build.sh');
-  var wordBase = (heapBase + 15) & ~15;
-  var need = wordBase + wordBytes;
-  var have = ex.memory.buffer.byteLength;
-  if (need > have) ex.memory.grow(Math.ceil((need - have) / 65536));
+  // The word table goes at the end of the initial memory: past every static
+  // and the stack, and the kernel never allocates, so nothing else uses the
+  // pages added here. Do not go back to the linker's __heap_base. Rust 1.97
+  // stopped exporting it, and the table then landed on address 0, over the
+  // weights, with no error.
+  var wordBase = ex.memory.buffer.byteLength;
+  ex.memory.grow(Math.ceil(wordBytes / 65536));
 
   // Stream chunks ONE AT A TIME via a cursor. plv8.execute() would materialize
   // every chunk simultaneously (2.2GB for bge-m3) on top of the wasm memory and
@@ -102,7 +137,7 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
   loadInto("pgt_rest", restRanges);
   loadInto("pgt_word", [{ ptr: wordBase, len: wordBytes }]);
   ex.set_word_base(wordBase);
-  if (ex.prep) ex.prep();  // int8 kernels precompute weight row sums
+  ex.prep();  // int8 kernels precompute weight row sums
 
   var vrows = plv8.execute("select kind, data from pgt_vocab where key=$1", [mkey]);
   var vocab = {}, kind = null;
@@ -112,7 +147,37 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
     else if (vrows[i].kind === 'fold') { vocab.fold = JSON.parse(vrows[i].data); }
     else if (vrows[i].kind === 'nfkc') { vocab.nfkc = JSON.parse(vrows[i].data); }
   }
-  globalThis.__pgt[mkey] = { ex: ex, meta: meta, vocab: vocab, kind: kind, flavor: use };
+
+  if (!kind) plv8.elog(ERROR, "no tokenizer data stored for '" + mkey + "'; load it again");
+
+  // Self-test under a temporary key, through the same functions that serve
+  // queries. The model is published under its own key only if it passes.
+  var candidate = mkey + '#candidate';
+  cache[candidate] = { ex: ex, meta: meta, vocab: vocab, kind: kind, flavor: use };
+  try {
+    var tokenize = plv8.find_function(kind === 'spm' ? 'pgt_tok_spm' : 'pgt_tok_wordpiece');
+    var embedIds = plv8.find_function('pgt_embed_ids');
+    for (var t = 0; t < tests.length; t++) {
+      var want = tests[t], label = "self-test of '" + mkey + "' (" + use + ') failed on text ' + (t + 1) + ': ';
+      var got = tokenize(candidate, want.text);
+      if (JSON.stringify(got) !== JSON.stringify(want.ids))
+        plv8.elog(ERROR, label + 'token ids differ from the HuggingFace tokenizer; got ' +
+          JSON.stringify(got).slice(0, 200) + ', expected ' + JSON.stringify(want.ids).slice(0, 200));
+      var emb = embedIds(candidate, got);   // checks finite values and unit norm
+      var dot = 0, ee = 0, ww = 0;
+      for (var d = 0; d < emb.length; d++) {
+        dot += emb[d] * want.emb[d]; ee += emb[d] * emb[d]; ww += want.emb[d] * want.emb[d];
+      }
+      var cos = dot / Math.sqrt(ee * ww);
+      if (emb.length !== want.emb.length || !(cos >= meta.min_cosine))
+        plv8.elog(ERROR, label + 'cosine with the PyTorch embedding is ' + cos + ', the minimum is ' +
+          meta.min_cosine + '; the kernel or the weights are wrong');
+    }
+    cache[mkey] = cache[candidate];
+  } finally {
+    delete cache[candidate];
+  }
+  delete globalThis.__pgt;   // models cached by releases before 0.4; frees their memory
   return 'loaded ' + mkey + ' (' + kind + ', ' + (wordBytes + restBytes + qwBytes) +
          ' weight bytes, ' + (use === 'relaxed' ? 'relaxed-simd' : 'simd128') +
          ') in ' + (Date.now() - t0) + 'ms';
@@ -120,7 +185,7 @@ $js$;
 
 -- WordPiece (BERT), cased or uncased per meta. Returns int[] ids.
 CREATE OR REPLACE FUNCTION pgt_tok_wordpiece(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
-  var m = globalThis.__pgt[mkey], V = m.vocab.wp, meta = m.meta;
+  var m = globalThis.__pgt2[mkey], V = m.vocab.wp, meta = m.meta;
   var vocab = V.vocab, fold = m.vocab.fold || {};
   var lower = !!meta.do_lower_case;
 
@@ -181,7 +246,7 @@ $js$;
 
 -- sentencepiece unigram (XLM-R). Viterbi best segmentation over normalized text.
 CREATE OR REPLACE FUNCTION pgt_tok_spm(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
-  var m = globalThis.__pgt[mkey], S = m.vocab.spm, meta = m.meta;
+  var m = globalThis.__pgt2[mkey], S = m.vocab.spm, meta = m.meta;
   var score = S.score, off = S.fairseq_offset;   // piece -> unigram score; hf_id = spm_id+off
   var pieceId = S.piece_id;                       // piece -> spm_id
   var MARK = String.fromCharCode(0x2581);         // sentencepiece space marker (▁)
@@ -242,20 +307,32 @@ CREATE OR REPLACE FUNCTION pgt_tok_spm(mkey text, input text) RETURNS int[] LANG
 $js$;
 
 CREATE OR REPLACE FUNCTION pgt_tokenize(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
-  if (!globalThis.__pgt || !globalThis.__pgt[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
-  var kind = globalThis.__pgt[mkey].kind;
+  if (input === null || input === undefined) plv8.elog(ERROR, 'pgt_tokenize: the text is NULL');
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
+  var kind = globalThis.__pgt2[mkey].kind;
   var fn = kind === 'spm' ? 'pgt_tok_spm' : 'pgt_tok_wordpiece';
   return plv8.find_function(fn)(mkey, input);
 $js$;
 
+-- Embeds token ids. Refuses ids the model has no row for, more ids than it has
+-- positions for, and any result that is not a finite unit vector.
 CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] LANGUAGE plv8 AS $js$
-  if (!globalThis.__pgt || !globalThis.__pgt[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
-  var ex = globalThis.__pgt[mkey].ex, H = ex.hidden();
-  var n = Math.min(ids.length, ex.max_tokens());
-  var view = new Uint32Array(ex.memory.buffer, ex.ids_ptr(), n);
-  for (var i = 0; i < n; i++) view[i] = ids[i];
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
+  var m = globalThis.__pgt2[mkey], ex = m.ex, H = ex.hidden(), V = m.meta.V, max = ex.max_tokens();
+  if (!ids || ids.length === 0) plv8.elog(ERROR, 'pgt_embed_ids: the id array is NULL or empty');
+  var n = ids.length;
+  if (n > max) plv8.elog(ERROR, 'pgt_embed_ids: ' + n + " ids, but '" + mkey + "' takes at most " + max);
+  for (var i = 0; i < n; i++)
+    if (!Number.isInteger(ids[i]) || ids[i] < 0 || ids[i] >= V)
+      plv8.elog(ERROR, 'pgt_embed_ids: id ' + ids[i] + ' at position ' + (i + 1) + " is not in 0.." + (V - 1));
+  new Uint32Array(ex.memory.buffer, ex.ids_ptr(), n).set(ids);
   ex.forward(n);
-  return Array.from(new Float32Array(ex.memory.buffer, ex.out_ptr(), H));
+  var out = Array.from(new Float32Array(ex.memory.buffer, ex.out_ptr(), H)), sq = 0;
+  for (var d = 0; d < H; d++) sq += out[d] * out[d];
+  if (!(Math.abs(Math.sqrt(sq) - 1) < 1e-3))   // also true for NaN and infinity
+    plv8.elog(ERROR, "pgt_embed_ids: '" + mkey + "' gave a vector of length " + Math.sqrt(sq) +
+      ' instead of 1; the kernel or the weights are wrong');
+  return out;
 $js$;
 
 CREATE OR REPLACE FUNCTION pgt_embed(mkey text, input text) RETURNS float4[] LANGUAGE plv8 AS $js$
@@ -265,7 +342,7 @@ $js$;
 
 -- throughput helper: embed each id-array `reps` times (skips tokenization)
 CREATE OR REPLACE FUNCTION pgt_bench_ids(mkey text, id_arrays text, reps int) RETURNS float8 LANGUAGE plv8 AS $js$
-  if (!globalThis.__pgt || !globalThis.__pgt[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
   var arrs = JSON.parse(id_arrays), emb = plv8.find_function("pgt_embed_ids");
   var t0 = Date.now();
   for (var r = 0; r < reps; r++) for (var i = 0; i < arrs.length; i++) emb(mkey, arrs[i]);

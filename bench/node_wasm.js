@@ -6,14 +6,17 @@
 // long refs and ms/query on short refs).
 //
 //   node bench/node_wasm.js <key> [--flavor baseline|relaxed] [--artifacts dir]
+//
+// With --embed ids.json (a list of id arrays) it prints the embeddings as JSON
+// and exits, so a kernel can be tested without a database.
 'use strict';
 const fs = require('fs');
 const path = require('path');
 
 const args = process.argv.slice(2);
-const key = args.find(a => !a.startsWith('--'));
+const key = args.find((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--')));
 const flag = n => { const i = args.indexOf('--' + n); return i >= 0 ? args[i + 1] : null; };
-if (!key) { console.error('usage: node bench/node_wasm.js <key> [--flavor baseline|relaxed] [--artifacts dir]'); process.exit(2); }
+if (!key) { console.error('usage: node bench/node_wasm.js <key> [--flavor baseline|relaxed] [--artifacts dir] [--embed ids.json]'); process.exit(2); }
 const art = flag('artifacts') || process.env.PGT_ARTIFACTS || path.join(__dirname, '..', 'artifacts');
 
 // same 60-byte relaxed-SIMD probe as pgt_load
@@ -30,14 +33,11 @@ if (use === 'relaxed' && !relaxedOk) { console.error("this V8 has no relaxed SIM
 const wasm = fs.readFileSync(path.join(art, use === 'relaxed' ? key + '.relaxed.wasm' : key + '.wasm'));
 const ex = new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports;
 
-const restBytes = ex.n_rest_bytes ? ex.n_rest_bytes() : ex.n_rest() * 4;
-const qwBytes = ex.n_qw_bytes ? ex.n_qw_bytes() : 0;
-const wordBytes = ex.n_word_bytes ? ex.n_word_bytes() : ex.n_word() * 4;
+const restBytes = ex.n_rest_bytes(), qwBytes = ex.n_qw_bytes(), wordBytes = ex.n_word_bytes();
 
-const heapBase = ex.__heap_base ? ex.__heap_base.value : ex.__heap_base;
-const wordBase = (heapBase + 15) & ~15;
-const need = wordBase + wordBytes, have = ex.memory.buffer.byteLength;
-if (need > have) ex.memory.grow(Math.ceil((need - have) / 65536));
+// word table at the end of the initial memory, as in pgt_load
+const wordBase = ex.memory.buffer.byteLength;
+ex.memory.grow(Math.ceil(wordBytes / 65536));
 
 const rest = fs.readFileSync(path.join(art, key + '_rest.bin'));
 if (rest.length !== restBytes + qwBytes) { console.error(`rest.bin is ${rest.length} bytes, kernel expects ${restBytes + qwBytes}`); process.exit(1); }
@@ -47,7 +47,7 @@ const word = fs.readFileSync(path.join(art, key + '_word.bin'));
 if (word.length !== wordBytes) { console.error(`word.bin is ${word.length} bytes, kernel expects ${wordBytes}`); process.exit(1); }
 new Uint8Array(ex.memory.buffer, wordBase, wordBytes).set(word);
 ex.set_word_base(wordBase);
-if (ex.prep) ex.prep();
+ex.prep();
 
 const H = ex.hidden(), MAXN = ex.max_tokens();
 function embed(ids) {
@@ -58,15 +58,21 @@ function embed(ids) {
   return new Float32Array(ex.memory.buffer, ex.out_ptr(), H);
 }
 
+if (flag('embed')) {
+  const lists = JSON.parse(fs.readFileSync(flag('embed'), 'utf8'));
+  process.stdout.write(JSON.stringify(lists.map(ids => Array.from(embed(ids)))) + '\n');
+  return;
+}
+
 const refs = JSON.parse(fs.readFileSync(path.join(art, key + '_refs.json'), 'utf8'));
 
 // sanity: cosine vs the PyTorch ground truth on a few refs
 let worst = 1;
 for (const r of refs.filter((_, i) => i % 10 === 0).slice(0, 8)) {
   const e = embed(r.ids);
-  let dot = 0;
-  for (let i = 0; i < H; i++) dot += e[i] * r.emb[i];
-  worst = Math.min(worst, dot);
+  let dot = 0, ee = 0, rr = 0;
+  for (let i = 0; i < H; i++) { dot += e[i] * r.emb[i]; ee += e[i] * e[i]; rr += r.emb[i] * r.emb[i]; }
+  worst = Math.min(worst, dot / Math.sqrt(ee * rr));   // NaN stays NaN
 }
 console.log(`${key} [${use === 'relaxed' ? 'relaxed-simd' : 'simd128'}] node ${process.version}, worst_cos=${worst.toFixed(6)}`);
 

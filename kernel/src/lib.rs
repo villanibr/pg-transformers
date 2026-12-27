@@ -45,9 +45,14 @@ const NQW: usize = if QUANT_INT8 { L * (4 * H * H + 2 * I * H) } else { 0 };
 const WORD_BYTES: usize = NWORD * (if QUANT_INT8 { 1 } else { 4 });
 
 // Only the "rest" (positions + layers) is a static; it stays < 2GB (isize::MAX
-// on wasm32). The word table (~1GB for bge-m3) is placed dynamically above the
-// heap base by the JS loader, and its address is stored in WORD_BASE. Keeping
-// both static would blow the wasm object-file's varint32 offset limit.
+// on wasm32). Keeping the word table (~1GB for bge-m3) static too would blow
+// the wasm object-file's varint32 offset limit, so the JS loader places it:
+// it grows the memory and puts the table at the old end of it, past every
+// static and the stack, and stores the address in WORD_BASE. That is safe
+// because this kernel never allocates: it is no_std with no allocator, so
+// nothing else ever claims memory above the initial size. Keep it that way,
+// or give the loader another way to find free memory. The loader does not
+// use the linker's __heap_base (Rust 1.97 stopped exporting it).
 static mut W: [f32; NREST] = [0.0; NREST];
 #[repr(align(16))]
 struct QAligned([i8; NQW]);
@@ -820,6 +825,21 @@ impl Cur {
     fn take(&mut self, n: usize) -> usize { let o = self.0; self.0 += n; o }
 }
 
+/// Position row per token, as HF computes it. BERT (POS_OFFSET 0) counts
+/// from 0. XLM-R (POS_OFFSET 2) has pad id 1: a pad token, which only shows
+/// up here when the text spells out "<pad>", takes position 1, and the other
+/// tokens count from 2 without counting pads.
+struct Positions(usize);
+impl Positions {
+    #[inline(always)]
+    fn next(&mut self, id: usize) -> usize {
+        if POS_OFFSET > 0 && id == POS_OFFSET - 1 { return POS_OFFSET - 1; }
+        let p = self.0 + POS_OFFSET;
+        self.0 += 1;
+        p
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn forward(n_tokens: i32) {
     unsafe {
@@ -835,16 +855,18 @@ pub extern "C" fn forward(n_tokens: i32) {
         let eb = c.take(H);
         let wsc = if QUANT_INT8 { c.take(V) } else { 0 }; // per-vocab-row word scales
 
+        let mut ps = Positions(0);
         if QUANT_INT8 {
             let word = WORD_BASE as *const i8;
             for t in 0..n {
                 let id = (IDS[t] as usize).min(V - 1);
+                let pt = ps.next(id);
                 let s = W[wsc + id];
                 let wr = word.add(id * H);
                 let xr = X.as_mut_ptr().add(t * H);
                 for d in 0..H {
                     *xr.add(d) = s * (*wr.add(d) as f32)
-                        + W[pos + (t + POS_OFFSET) * H + d]
+                        + W[pos + pt * H + d]
                         + W[typ + d];
                 }
                 ln_row(xr, eg, eb);
@@ -853,10 +875,11 @@ pub extern "C" fn forward(n_tokens: i32) {
             let word = WORD_BASE as *const f32;
             for t in 0..n {
                 let id = (IDS[t] as usize).min(V - 1);
+                let pt = ps.next(id);
                 let xr = X.as_mut_ptr().add(t * H);
                 for d in 0..H {
                     *xr.add(d) = *word.add(id * H + d)
-                        + W[pos + (t + POS_OFFSET) * H + d]
+                        + W[pos + pt * H + d]
                         + W[typ + d];
                 }
                 ln_row(xr, eg, eb);
