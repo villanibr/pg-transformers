@@ -24,7 +24,8 @@ give application roles all rights on every new table:
 
 ```sql
 select t as table_name,
-       has_table_privilege('website', t, 'insert, update, delete, truncate') as can_change
+       has_table_privilege('website', t, 'delete, truncate')
+       or has_any_column_privilege('website', t, 'insert, update') as can_change
 from unnest(array['pgt_model', 'pgt_vocab', 'pgt_word', 'pgt_rest']) t;
 ```
 
@@ -71,6 +72,10 @@ grant execute on function pgt_embed(text, text),
 revoke select on pgt_model, pgt_vocab, pgt_word, pgt_rest from pgt_user;
 commit;
 ```
+
+If other roles got `execute` on these functions directly, as Supabase can do,
+revoke it from them in the same transaction. In `psql`, `\df+ pgt_*` shows who has
+it.
 
 Do this only if untrusted roles cannot create objects in the schema of these
 functions. Up to PostgreSQL 14, every role can do that in `public`, and it stays so
@@ -141,10 +146,10 @@ trigger embeds, and to `app` for everything else.
   longer than `server_connect_timeout` (15 seconds by default), pgbouncer gives up
   and tries again, over and over, and nobody is served. PostgreSQL still finishes
   the abandoned loads, which costs memory too.
-- The user that connects needs the rights of `pgt_user`, also when the application
-  changes to another role later. If `connect_query` fails, pgbouncer writes the
-  error to its log and uses the connection anyway. The first search then shows the
-  same error.
+- `connect_query` runs as the user that connects, before any `set role`. A login
+  that is `noinherit`, as in PostgREST, needs the rights of `pgt_user` granted to it
+  directly. If `connect_query` fails, pgbouncer writes the error to its log and
+  uses the connection anyway, and the first search tries to load the model again.
 - `pool_size` is per database user. If several users connect to `app_search`,
   also set `max_db_connections=4` on that line.
 - A `statement_timeout` shorter than the load stops it every time. Set it above
@@ -200,8 +205,9 @@ group by key order by key;
 ```
 
 First find what still uses the model. This lists functions, procedures, views,
-triggers and column defaults that contain the key. It cannot see a key that is
-put together at run time or read from a table. Look in your application and in the
+triggers and column defaults that contain the key in single quotes. It cannot see
+a key that is written differently, put together at run time or read from a table.
+Look in your application and in the
 `connect_query` of the pooler too:
 
 ```sql
@@ -227,7 +233,7 @@ Then remove the model, as the role that owns the tables. The `select` waits for 
 `pg-transformers load` that is running; without it, half of the model could stay:
 
 ```sql
-begin;
+begin isolation level read committed;
 select pg_advisory_xact_lock(hashtext('pg-transformers load'));
 delete from pgt_model where key = 'all-minilm';
 delete from pgt_vocab where key = 'all-minilm';

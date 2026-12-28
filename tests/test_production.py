@@ -91,8 +91,9 @@ def test_application_role_can_search_and_nothing_else(guide_db, run):
 def test_the_guide_shows_rights_from_before(guide_db, run):
     with session(guide_db) as c:
         c.execute(run.named("grant delete on pgt_word to website"))
+        c.execute(run.named("grant update (meta) on pgt_model to website"))
         rights = c.execute(run.named(statements("Who may use the models", GUIDE)[RIGHTS])).fetchall()
-        assert [t for t, can_change in rights if can_change] == ["pgt_word"]
+        assert [t for t, can_change in rights if can_change] == ["pgt_model", "pgt_word"]
 
 
 def test_execute_rights_are_enough_where_public_has_none(guide_db, run):
@@ -131,15 +132,16 @@ def test_roles_of_one_connection_share_a_model(guide_db, run):
                 c.execute(f"select {call}")
 
 
-def test_removal_waits_for_a_load(guide_db, run):
+def test_removal_waits_for_a_load(guide_db):
     with session(guide_db) as c, psycopg.connect(guide_db) as loading:
         # the statement in load() that keeps two loads apart
         loading.execute("select pg_advisory_xact_lock(hashtext('pg-transformers load'))")
         c.execute("set lock_timeout = '200ms'")
-        with pytest.raises(errors.LockNotAvailable):
-            run(c, "Removing a model")
-        c.execute("rollback")
-        assert embeds(c)
+        sql = statements("Removing a model", GUIDE)
+        begin = next(i for i, s in enumerate(sql) if s.startswith("begin"))
+        c.execute(sql[begin])
+        with pytest.raises(errors.LockNotAvailable):    # before anything is deleted
+            c.execute(sql[begin + 1])
 
 
 def test_remove_a_model(guide_db, run):
