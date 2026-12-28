@@ -1,8 +1,9 @@
 """Verify an in-DB model against the exported ground truth ({key}_refs.json).
 
-Four checks:
+Checks:
   1. tokenizer: pgt_tokenize must equal HF ids exactly, every ref
-  2. numerics:  pgt_embed_ids on HF ids vs PyTorch embedding
+  2. numerics:  pgt_embed_ids on HF ids vs PyTorch embedding, only when 1
+     found a difference. Otherwise 3 runs the same function on the same ids.
   3. end-to-end: pgt_embed(text) vs PyTorch embedding
   4. throughput: ms/doc on long refs, ms/query on short refs
 
@@ -25,7 +26,14 @@ NORM_TOL = 1e-3  # same limit as pgt_embed_ids
 
 def verify(key, dsn=None, refs_emb=0, thru_long=20, thru_short=40, flavor=None):
     art = registry.artifacts_dir()
-    refs = json.load(open(os.path.join(art, f"{key}_refs.json"), encoding="utf-8"))
+    try:
+        with open(os.path.join(art, f"{key}_refs.json"), encoding="utf-8") as f:
+            refs = json.load(f)
+    except FileNotFoundError as e:
+        raise registry.UserError(f"{e.filename} not found; run pg-transformers export {key}") from e
+    except ValueError as e:
+        raise registry.UserError(f"{key}_refs.json is damaged ({e}); run pg-transformers "
+                                 f"export {key} again") from e
     emb_refs = refs if refs_emb <= 0 else refs[:: max(1, len(refs) // refs_emb)][:refs_emb]
     thr = float(registry.model(key)["min_cosine"])
 
@@ -45,8 +53,9 @@ def verify(key, dsn=None, refs_emb=0, thru_long=20, thru_short=40, flavor=None):
     print(f"tokenizer: {len(refs)-mism}/{len(refs)} exact id match")
 
     # 2. numeric parity (reference ids -> bypass tokenizer)
-    ok &= _report("numerics", thr, *_compare(
-        cur, key, "pgt_embed_ids", [(r["ids"], r["emb"]) for r in emb_refs]))
+    if mism:
+        ok &= _report("numerics", thr, *_compare(
+            cur, key, "pgt_embed_ids", [(r["ids"], r["emb"]) for r in emb_refs]))
 
     # 3. end-to-end parity (text -> tokenizer -> embed)
     ok &= _report("end-to-end", thr, *_compare(

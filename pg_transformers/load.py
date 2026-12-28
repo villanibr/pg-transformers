@@ -13,10 +13,12 @@ What a load guarantees:
   any step fails, the database keeps the functions and models it had. The price
   is disk space: old and new rows exist side by side until the commit, and
   vacuum frees the old ones later.
+- Weights that are already stored, byte for byte, stay where they are. With
+  skip_weights, a load that would have to write weights stops instead.
 - Before the commit, the sha256 of every stored chunk is compared with the
-  artifact, also with skip_weights, where the weights are the ones already
-  stored. The checksums go into pgt_model.meta, and pgt_load checks every
-  value it reads against them, in every session.
+  artifact, also for weights that stayed. The checksums go into
+  pgt_model.meta, and pgt_load checks every value it reads against them, in
+  every session.
 
 The SQL functions are shared by all models of a database, and the current ones
 refuse models stored in an older format. So a load that would leave such models
@@ -42,7 +44,7 @@ WEIGHT_FILES = {"pgt_rest": "rest.bin", "pgt_word": "word.bin"}
 SELFTEST_MAX_IDS = 32     # the self-test runs in every session, so keep it short
 
 
-class LoadError(Exception):
+class LoadError(registry.UserError):
     """The load was refused; nothing in the database changed."""
 
 
@@ -58,13 +60,13 @@ def load(keys, dsn=None, skip_weights=False, allow_stale_models=False):
         warnings = _check_stale(cur, keys, allow_stale_models)
         for m in models:
             warnings += _vectors_changed(cur, m)
-            _store(cur, m, skip_weights)
-            _check_stored(cur, m)   # adds the checksums to m.meta
+            kept = _store(cur, m, skip_weights)
+            _check_stored(cur, m, kept)   # adds the checksums to m.meta
             cur.execute("update pgt_model set meta=%s where key=%s", (_dump(m.meta), m.key))
             try:
                 cur.execute("select pgt_load(%s)", (m.key,))
             except psycopg.Error as e:
-                raise LoadError(f"{m.key}: {e.diag.message_primary or e}") from e
+                raise LoadError(f"{m.key}: {registry.one_line(e)}") from e
             print(cur.fetchone()[0])
             # one copy at a time: big models would add up in this backend
             cur.execute("do $$ globalThis.__pgt2 = {}; $$ language plv8")
@@ -246,6 +248,7 @@ def _vectors_changed(cur, m):
 
 
 def _store(cur, m, skip_weights):
+    """Returns {table: checksums} of the weights that were already there."""
     cur.execute("delete from pgt_model where key=%s", (m.key,))
     cur.execute("insert into pgt_model (key, wasm, meta, wasm_relaxed) values (%s,%b,%s,%b)",
                 (m.key, m.wasm, _dump(m.meta), m.wasm_relaxed))
@@ -253,9 +256,19 @@ def _store(cur, m, skip_weights):
     for kind, data in m.vocab.items():
         cur.execute("insert into pgt_vocab (key, kind, data) values (%s,%s,%s)",
                     (m.key, kind, data))
-    if skip_weights:
-        return
+    kept = {}
     for table, path in m.weights.items():
+        try:
+            with cur.connection.transaction():   # a savepoint
+                kept[table] = _stored_sums(cur, m, table)
+        except psycopg.InternalError as e:   # damaged on disk, PostgreSQL cannot read it
+            print(f"  {table}: the stored weights cannot be read ({registry.one_line(e)})")
+            kept[table] = None
+        if skip_weights:
+            continue   # _check_stored refuses other weights
+        if kept[table]:
+            print(f"  {table}: the stored weights are the same, keeping them")
+            continue
         cur.execute(f"delete from {table} where key=%s", (m.key,))
         with open(path, "rb") as f:
             count = 0
@@ -264,11 +277,14 @@ def _store(cur, m, skip_weights):
                             (m.key, count, data))
                 count += 1
         print(f"  {table}: {os.path.getsize(path)/1e6:.0f}MB in {count} chunks")
+        del kept[table]
+    return kept
 
 
-def _check_stored(cur, m):
+def _check_stored(cur, m, kept):
     """Compare what the database holds with the artifacts, chunk by chunk, and
-    keep the checksums, cut as stored, in m.meta["sha256"] for pgt_load."""
+    keep the checksums, cut as stored, in m.meta["sha256"] for pgt_load. kept
+    is what _store returned: weights that it has already compared."""
     sums = {"wasm": _sha(m.wasm), "wasm_relaxed": _sha(m.wasm_relaxed),
             "vocab": {k: _sha(v) for k, v in m.vocab.items()}}
     cur.execute("select sha256(wasm), sha256(wasm_relaxed) from pgt_model where key=%s", (m.key,))
@@ -278,23 +294,30 @@ def _check_stored(cur, m):
                 (m.key,))
     if {k: _hex(h) for k, h in cur.fetchall()} != sums["vocab"]:
         bad.append("tokenizer data")
-    for table, path in m.weights.items():
-        cur.execute(f"select octet_length(chunk), sha256(chunk) from {table} "
-                    f"where key=%s order by idx", (m.key,))
-        stored = [(size, _hex(h)) for size, h in cur.fetchall()]
-        sums[table] = [h for _, h in stored]
-        if stored == m.chunks[table]:
-            continue
-        # weights stored earlier may be cut at other sizes; hash the file the same
-        # way, and all of it again, because it may have changed since the first check
-        sizes = [size or 0 for size, _ in stored]
-        if (sum(sizes) != os.path.getsize(path)
-                or _file_hashes(path, sizes) != (stored, m.meta["files"][WEIGHT_FILES[table]])):
+    for table in m.weights:
+        sums[table] = kept[table] if table in kept else _stored_sums(cur, m, table)
+        if not sums[table]:
             bad.append(table)
     if bad:
         raise LoadError(f"{m.key}: the stored {', '.join(bad)} differ from the artifacts"
                         + ("; load without --skip-weights" if {*bad} & {*m.weights} else ""))
     m.meta["sha256"] = sums
+
+
+def _stored_sums(cur, m, table):
+    """The sha256 of every stored chunk, or None when the chunks together are
+    not the artifact."""
+    cur.execute(f"select octet_length(chunk), sha256(chunk) from {table} "
+                f"where key=%s order by idx", (m.key,))
+    stored = [(size, _hex(h)) for size, h in cur.fetchall()]
+    if stored != m.chunks[table]:
+        # weights stored earlier may be cut at other sizes; hash the file the same
+        # way, and all of it again, because it may have changed since the first check
+        path, sizes = m.weights[table], [size or 0 for size, _ in stored]
+        if (sum(sizes) != os.path.getsize(path)
+                or _file_hashes(path, sizes) != (stored, m.meta["files"][WEIGHT_FILES[table]])):
+            return None
+    return [h for _, h in stored]
 
 
 def _file_hashes(path, sizes=None):

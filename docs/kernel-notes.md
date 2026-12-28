@@ -33,6 +33,28 @@ went down to cosine 0.958. Rounding the same weights to int8 in PyTorch, with
 float activations, gives 0.955 on such a text, so the loss comes from the
 quantization and not from the kernel. The fp32 model has no such loss.
 
+## How the matrix products are cut up
+
+Nearly all the time goes into matrix products, and most of that is moving
+numbers rather than multiplying them. Three choices keep the numbers close:
+
+- Tokens go through a layer in panels of about 32 KB, to fit the L1 cache, but
+  never fewer than 4 tokens (64 KB in the widest fp32 layer). Weight rows go in
+  blocks of 256 KB, which fit L2.
+- The innermost loop is a tile that keeps its running sums in SIMD registers.
+  For fp32 it takes 4 tokens by 4 output rows on Arm, which has 32 such
+  registers, and 4 by 2 on x86, where the 16 registers cannot hold the larger
+  one: there it was up to 20% slower. wasm cannot see which CPU it runs on, so
+  `pgt_load` tells the kernel (`set_wide_tile`). The int8 tile is 4 by 2
+  everywhere. The last 1 to 3 tokens have tiles of their own size.
+- Attention runs as two matrix products per head: scores, then the weighted
+  sum of the values. The keys are first copied to one token per column, so
+  neither product needs a sum across a register.
+
+Panels, blocks and tiles only change the order of independent sums. They do
+not change a bit of the result, and `tests/test_kernel.py` checks that for the
+two fp32 tiles.
+
 ## Where the word table goes
 
 The kernel has no allocator. Weights, activations and the stack have fixed
@@ -61,9 +83,9 @@ on Sapphire Rapids; caught by `verify`). `pgt_load` therefore never
 auto-picks relaxed for quantized kernels on x86, and you should not force
 `--flavor relaxed` on one. On Arm neither problem exists, and the relaxed
 kernel is both correct and much faster: one SDOT per 16 columns gives the
-int8 models 2.4-2.8x their baseline-kernel throughput on Graviton4.
+int8 models 2.4-3.2x their baseline-kernel throughput on Graviton4.
 
 On x86 the baseline int8 kernel is nothing to apologize for: its
 `i32x4.dot_i16x8_s` inner loop lowers to `pmaddwd`, which x86 executes
-relatively better than NEON does, and the same kernel runs about 1.5x
+relatively better than NEON does, and the same kernel runs 1.7-1.8x
 faster on Sapphire Rapids than on Graviton4.

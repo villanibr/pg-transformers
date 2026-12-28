@@ -9,7 +9,7 @@ ports without code changes.
 - Architecture: BERT or XLM-R shaped, post-LayerNorm, GELU FFN. RoPE models,
   pre-LN models, and decoder LLMs need kernel changes.
 - Dims: `hidden`, `intermediate` and `hidden/heads` must be multiples of 16
-  (the SIMD dot product's unroll). For int8, `hidden` and `intermediate` must
+  (the kernel's SIMD tiles). For int8, `hidden` and `intermediate` must
   be multiples of 128. Checked at build time.
 - Tokenizer: WordPiece (cased or uncased) or sentencepiece unigram. A new
   tokenizer family needs a new plv8 function. The exporter stops when the
@@ -23,9 +23,8 @@ ports without code changes.
    `num_attention_heads` -> `heads`, `layer_norm_eps` -> `ln_eps`).
    `pos_offset` is 0 for BERT, 2 for RoBERTa-family. `max_tokens` is the
    sentence-transformers `max_seq_length`; the exporter prints a note when they
-   differ. It checks the values copied from `config.json` and stops on a
-   mismatch. A wrong `pos_offset` or `pooling` shows up only later, when `load`
-   refuses the model.
+   differ. It checks all the other values against the original model and stops
+   on a mismatch.
    Set `revision` to the HuggingFace commit you tested. Without it the exporter
    takes the newest one (offline, the one in the HuggingFace cache) and records
    it in the meta.

@@ -9,6 +9,7 @@ are skipped, so CI can run with just all-minilm.
 import os
 import sys
 
+import psycopg
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -30,5 +31,10 @@ def test_parity(key, flavor):
         # asked for by name: a skip would look like a pass
         (pytest.fail if os.environ.get("PGT_MODELS") else pytest.skip)(
             f"no artifacts for {key}; run export+load first")
+    if flavor == "baseline":
+        with psycopg.connect(registry.default_dsn()) as conn:
+            if "simd128" in conn.execute("select pgt_load(%s)", (key,)).fetchone()[0]:
+                pytest.skip("auto runs the baseline kernel here, and has tested it")
     refs_emb = int(os.environ.get("PGT_REFS_EMB", "0"))
-    assert verify(key, refs_emb=refs_emb, flavor=flavor), f"{key} failed parity"
+    # the throughput part only has to run: nothing here reads its numbers
+    assert verify(key, refs_emb=refs_emb, thru_long=1, thru_short=1, flavor=flavor), f"{key} failed parity"

@@ -1,6 +1,6 @@
 [project]
 name = "pg-transformers"
-version = "0.4.1"
+version = "0.5.0"
 description = "Transformer sentence embeddings inside PostgreSQL: plv8 + WebAssembly, no native extensions"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -13,8 +13,9 @@ dependencies = [
 [project.optional-dependencies]
 # converting models needs the ML stack; loading/verifying artifacts does not.
 # transformers >= 5: older tokenizers keep a trailing space token on
-# whitespace-edge inputs, which this port does not
-export = ["torch", "sentence-transformers", "transformers>=5"]
+# whitespace-edge inputs, which this port does not.
+# sentence-transformers >= 5.4: the exporter reads Pooling.pooling_mode
+export = ["torch", "sentence-transformers>=5.4", "transformers>=5"]
 test = ["pytest", "pytest-xdist", "transformers>=5"]
 
 [project.scripts]

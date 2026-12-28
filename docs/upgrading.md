@@ -1,4 +1,4 @@
-# Upgrading a database to 0.4
+# Upgrading a database from 0.3 or older
 
 0.4 changes the kernels, the tokenizer data and the SQL functions together,
 so every model has to be exported and loaded again. Some stored embeddings
@@ -75,9 +75,9 @@ pg-transformers verify bge-m3
 
 `load` runs in one transaction. If anything fails, the database keeps the old
 functions and models, and they still work. Until the commit the old and the
-new weights are both on disk, so have free space for a second copy. To avoid
-that, pass `--skip-weights`: it keeps the stored weights if they are identical
-to the exported ones, and stops with an error if not.
+new weights are both on disk, so have free space for a second copy. Weights that
+are identical to the stored ones are not written again. With `--skip-weights`,
+`load` stops with an error instead of writing weights.
 
 0.4 adds two functions that `pgt_load` calls, `pgt_parse_vocab` and
 `pgt_load_chunk`. `load` lets every role that can run `pgt_load` run them too.

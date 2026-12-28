@@ -18,7 +18,7 @@ Registry dims are validated against the real HF config; mismatches fail loudly.
 Every download of one export uses the same HF revision, which meta.json records
 together with the version of the tokenizers library. The tokenizer data is
 measured from that library, so its version is part of the result.
-Needs the heavy deps: pip install 'pg-transformers[export]'.
+Needs the heavy deps: pip install -e '.[export]' in a clone.
 """
 import hashlib
 import json
@@ -27,7 +27,7 @@ import os
 import numpy as np
 
 from . import registry, tokenizer_data
-from .load import artifact_files, vocab_kinds
+from .load import FORMAT, artifact_files, vocab_kinds
 from .reference_texts import build as build_texts
 
 
@@ -61,17 +61,24 @@ def export(key):
     encoder = st[0].auto_model
     cfg = encoder.config
 
-    # the registry must match the real model; a silent mismatch would produce
-    # garbage embeddings with no error, so fail here instead
+    # The registry must match the real model. The self-test would refuse a wrong
+    # value at load, but without saying which one it is.
+    pad = encoder.embeddings.position_embeddings.padding_idx
     expect = {"vocab_size": cfg.vocab_size, "hidden": cfg.hidden_size,
               "layers": cfg.num_hidden_layers, "intermediate": cfg.intermediate_size,
-              "heads": cfg.num_attention_heads,
+              "heads": cfg.num_attention_heads, "pooling": st[1].pooling_mode,
+              "pos_offset": 0 if pad is None else pad + 1,
               "ln_eps": float(cfg.layer_norm_eps)}
     for k, v in expect.items():
-        if (abs(m[k] - v) > 1e-15 if k == "ln_eps" else m[k] != v):
-            raise SystemExit(f"models.toml mismatch for {key}.{k}: registry {m[k]} != HF {v}")
+        if k not in m or (abs(m[k] - v) > 1e-15 if k == "ln_eps" else m[k] != v):
+            raise registry.UserError(f"models.toml mismatch for {key}.{k}: registry {m.get(k)} != HF {v}")
 
-    sd = {k: v.detach().numpy().astype(np.float32) for k, v in encoder.state_dict().items()}
+    rows = encoder.embeddings.position_embeddings.num_embeddings
+    if maxn + pos_off > rows:
+        raise registry.UserError(f"models.toml: {key}.max_tokens is {maxn}, the model has "
+                                 f"{rows - pos_off} positions")
+
+    sd = {k: v.detach().numpy().astype(np.float32, copy=False) for k, v in encoder.state_dict().items()}
     V, H, L, I = cfg.vocab_size, cfg.hidden_size, cfg.num_hidden_layers, cfg.intermediate_size
     P = maxn + pos_off
     quant = m.get("quant") == "int8"
@@ -92,67 +99,21 @@ def export(key):
                 digest.update(part)
         files[name] = digest.hexdigest()
 
-    word = sd["embeddings.word_embeddings.weight"]
-    if quant:
-        qword, wscale = _quant_rows(word)
-        write("word.bin", _bytes(qword))
-    else:
-        write("word.bin", _bytes(word))
-
-    parts, qparts = [], []
-    def add(name, shape):
-        a = sd[name]
-        assert a.shape == shape, (name, a.shape, shape)
-        parts.append(a.ravel())
-    def addq(wname, bname, shape):
-        # int8 linear: scale + bias go to the f32 part, weights to the QW part
-        a = sd[wname]
-        assert a.shape == shape, (wname, a.shape, shape)
-        q, s = _quant_rows(a)
-        qparts.append(q.ravel())
-        parts.append(s)
-        add(bname, (shape[0],))
-    pos = sd["embeddings.position_embeddings.weight"]
-    assert pos.shape[0] >= P and pos.shape[1] == H, ("position_embeddings", pos.shape)
-    parts.append(pos[:P].ravel())
-    parts.append(sd["embeddings.token_type_embeddings.weight"][0].ravel())  # type 0 only
-    add("embeddings.LayerNorm.weight", (H,))
-    add("embeddings.LayerNorm.bias", (H,))
-    if quant:
-        parts.append(wscale)
-    for l in range(L):
-        p = f"encoder.layer.{l}."
-        if quant:
-            addq(p + "attention.self.query.weight", p + "attention.self.query.bias", (H, H))
-            addq(p + "attention.self.key.weight", p + "attention.self.key.bias", (H, H))
-            addq(p + "attention.self.value.weight", p + "attention.self.value.bias", (H, H))
-            addq(p + "attention.output.dense.weight", p + "attention.output.dense.bias", (H, H))
-            add(p + "attention.output.LayerNorm.weight", (H,)); add(p + "attention.output.LayerNorm.bias", (H,))
-            addq(p + "intermediate.dense.weight", p + "intermediate.dense.bias", (I, H))
-            addq(p + "output.dense.weight", p + "output.dense.bias", (H, I))
-            add(p + "output.LayerNorm.weight", (H,)); add(p + "output.LayerNorm.bias", (H,))
-        else:
-            add(p + "attention.self.query.weight", (H, H)); add(p + "attention.self.query.bias", (H,))
-            add(p + "attention.self.key.weight", (H, H));   add(p + "attention.self.key.bias", (H,))
-            add(p + "attention.self.value.weight", (H, H)); add(p + "attention.self.value.bias", (H,))
-            add(p + "attention.output.dense.weight", (H, H)); add(p + "attention.output.dense.bias", (H,))
-            add(p + "attention.output.LayerNorm.weight", (H,)); add(p + "attention.output.LayerNorm.bias", (H,))
-            add(p + "intermediate.dense.weight", (I, H)); add(p + "intermediate.dense.bias", (I,))
-            add(p + "output.dense.weight", (H, I)); add(p + "output.dense.bias", (H,))
-            add(p + "output.LayerNorm.weight", (H,)); add(p + "output.LayerNorm.bias", (H,))
-    rest = np.concatenate(parts).astype(np.float32)
-    qw = np.concatenate(qparts) if qparts else np.zeros(0, dtype=np.int8)
-    write("rest.bin", _bytes(rest), _bytes(qw))
+    weights = layout(sd, m)
+    for name, arrays in weights.items():
+        write(name, *map(_bytes, arrays))
     word_bytes = V * H * (1 if quant else 4)
-    print(f"  word {word_bytes/1e6:.0f}MB + rest {rest.size*4/1e6:.0f}MB"
-          + (f" + qw {qw.size/1e6:.0f}MB" if quant else ""), flush=True)
+    qw_bytes = sum(a.nbytes for a in weights["rest.bin"] if a.dtype == np.int8)
+    rest_bytes = sum(a.nbytes for a in weights["rest.bin"]) - qw_bytes
+    print(f"  word {word_bytes/1e6:.0f}MB + rest {rest_bytes/1e6:.0f}MB"
+          + (f" + qw {qw_bytes/1e6:.0f}MB" if quant else ""), flush=True)
 
-    meta = {"format": tokenizer_data.FORMAT, "key": key, "hf_id": hf_id,
+    meta = {"format": FORMAT, "key": key, "hf_id": hf_id,
             "revision": revision, "tokenizers": tokenizers.__version__, "V": V, "H": H, "L": L, "I": I,
             "maxn": maxn, "pos_offset": pos_off, "pool_cls": m["pooling"] == "cls",
             "tokenizer": m["tokenizer"], "quant": m.get("quant"),
-            "word_bytes": word_bytes, "rest_bytes": int(rest.size) * 4,
-            "qw_bytes": int(qw.size), "files": files}
+            "word_bytes": word_bytes, "rest_bytes": rest_bytes,
+            "qw_bytes": qw_bytes, "files": files}
     if m.get("base") and _copy_base_artifacts(m["base"], meta, out_dir, write):
         print(f"  tokenizer/refs artifacts copied from base {m['base']}", flush=True)
     else:
@@ -162,6 +123,50 @@ def export(key):
     with open(meta_path, "w") as f:
         json.dump(meta, f)
     print("  done", flush=True)
+
+
+def layout(sd, m):
+    """{file name: arrays} of a state dict, in the order in which the cursor in
+    kernel/src/lib.rs reads them. m: the registry entry."""
+    H, I, P = m["hidden"], m["intermediate"], m["max_tokens"] + m["pos_offset"]
+    quant = m.get("quant") == "int8"
+    f32, i8 = [], []
+
+    def get(name, *shape):
+        # a transposed matrix would have the right size and give wrong vectors
+        if sd[name].shape != shape:
+            raise ValueError(f"{name} has shape {sd[name].shape}, expected {shape}")
+        return sd[name]
+
+    def linear(name, dout, din):
+        weight = get(name + ".weight", dout, din)
+        if quant:
+            weight, scale = _quant_rows(weight)
+            f32.append(scale)
+        (i8 if quant else f32).append(weight)
+        f32.append(get(name + ".bias", dout))
+
+    def norm(name):
+        f32.extend((get(name + ".weight", H), get(name + ".bias", H)))
+
+    name = "embeddings.position_embeddings.weight"
+    f32.append(get(name, max(P, len(sd[name])), H)[:P])
+    f32.append(sd["embeddings.token_type_embeddings.weight"][0])   # type 0 only
+    norm("embeddings.LayerNorm")
+    word = get("embeddings.word_embeddings.weight", m["vocab_size"], H)
+    if quant:
+        word, scale = _quant_rows(word)
+        f32.append(scale)
+    for n in range(m["layers"]):
+        p = f"encoder.layer.{n}."
+        for name in ("query", "key", "value"):
+            linear(p + "attention.self." + name, H, H)
+        linear(p + "attention.output.dense", H, H)
+        norm(p + "attention.output.LayerNorm")
+        linear(p + "intermediate.dense", I, H)
+        linear(p + "output.dense", H, I)
+        norm(p + "output.LayerNorm")
+    return {"word.bin": [word], "rest.bin": f32 + i8}
 
 
 def _bytes(a):
@@ -209,7 +214,7 @@ def _copy_base_artifacts(base, meta, out_dir, write):
 def _export_vocab(key, m, tok, write):
     top = max(tok.get_vocab().values())
     if top >= m["vocab_size"]:
-        raise SystemExit(f"{key}: the tokenizer makes ids up to {top}, "
+        raise registry.UserError(f"{key}: the tokenizer makes ids up to {top}, "
                          f"the model has {m['vocab_size']} embeddings")
     print("  measuring the tokenizer library over all code points (up to 1 min)...", flush=True)
     for kind, data in tokenizer_data.rows(tok, m["tokenizer"]).items():
@@ -227,7 +232,7 @@ def _export_refs(key, st, tok, maxn, write):
         # the embedding must come from the ids we store beside it
         used = st.tokenizer(t, truncation=True, max_length=maxn)["input_ids"]
         if ids != used:
-            raise SystemExit(f"{key}: AutoTokenizer and SentenceTransformer disagree on {t[:60]!r}")
+            raise registry.UserError(f"{key}: AutoTokenizer and SentenceTransformer disagree on {t[:60]!r}")
         refs.append({"text": t, "ids": ids, "emb": [round(float(x), 6) for x in e]})
     write("refs.json", json.dumps(refs, ensure_ascii=False).encode())
     print(f"  refs: {len(refs)}, emb dim {emb.shape[1]}", flush=True)

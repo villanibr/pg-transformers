@@ -34,14 +34,9 @@ const NWORD: usize = V * H;
 // type, LayerNorm params, biases and per-row scales (one per output row,
 // plus one per vocab row for the word table) in f32; the linear weights
 // themselves move to the QW int8 region.
-const NREST: usize = if QUANT_INT8 {
-    P * H + H + 2 * H + V + L * (14 * H + 2 * I)
-} else {
-    P * H + H + 2 * H
-        + L * (3 * (H * H + H) + (H * H + H) + 2 * H + (I * H + I) + (H * I + H) + 2 * H)
-};
+const NREST: usize = END.f;
 // int8 linear weights, bytes (empty for fp32 models)
-const NQW: usize = if QUANT_INT8 { L * (4 * H * H + 2 * I * H) } else { 0 };
+const NQW: usize = END.q;
 const WORD_BYTES: usize = NWORD * (if QUANT_INT8 { 1 } else { 4 });
 
 // Only the "rest" (positions + layers) is a static; it stays < 2GB (isize::MAX
@@ -66,9 +61,13 @@ static mut VA: [f32; MAXN * H] = [0.0; MAXN * H];
 static mut ATT: [f32; MAXN * H] = [0.0; MAXN * H];
 static mut PROJ: [f32; MAXN * H] = [0.0; MAXN * H];
 static mut FFN1: [f32; MAXN * I] = [0.0; MAXN * I];
-// +3 so the vectorized softmax can always run whole 4-lane chunks; the
-// spill lanes hold garbage that is never summed or read back
-static mut SCORES: [f32; MAXN + 3] = [0.0; MAXN + 3];
+// attention works on whole tiles of 8 tokens, so its row length is MAXN
+// rounded up to 8
+const NS: usize = (MAXN + 7) & !7;
+// one head's keys, one token per column: KT[d * NS + s]
+static mut KT: [f32; NS * DH] = [0.0; NS * DH];
+// scores of up to 4 query tokens, NS apart
+static mut SCORES: [f32; NS * 4] = [0.0; NS * 4];
 static mut OUT: [f32; H] = [0.0; H];
 
 // int8 builds quantize the input rows of every linear to asymmetric u8
@@ -92,9 +91,7 @@ const NASC: usize = if QUANT_INT8 { MAXN * MAXNB } else { 0 };
 // order; filled by prep() after the weights stream in, used to fold the
 // activation offset back in per block:
 // sum_i(w*x) = sum_b(ascale_b*dot(wq_b,xq_b) + xmin_b*rowsum_b)
-const NROWS: usize = if QUANT_INT8 {
-    L * (4 * H * (H / BQ) + I * (H / BQ) + H * (I / BQ))
-} else { 0 };
+const NROWS: usize = END.r;
 // relaxed builds quantize activations to 7 bits: the relaxed i8 dot only
 // guarantees portable results when its second operand has no high bit, so
 // u7 activations allow a single dot per 16 columns (vs a 3-dot u8 split).
@@ -131,10 +128,10 @@ pub extern "C" fn max_tokens() -> i32 { MAXN as i32 }
 pub extern "C" fn hidden() -> i32 { H as i32 }
 
 /// sum each BQ-block of each int8 weight row into RSUM (exact small ints)
-unsafe fn sum_rows(w_off: usize, r_off: usize, rows: usize, din: usize) {
-    let nb = din / BQ;
-    for j in 0..rows {
-        let wj = QW.0.as_ptr().add(w_off + j * din);
+unsafe fn sum_rows(l: &Linear) {
+    let nb = l.din / BQ;
+    for j in 0..l.dout {
+        let wj = QW.0.as_ptr().add(l.w + j * l.din);
         for b in 0..nb {
             let mut acc = i32x4_splat(0);
             let mut i = b * BQ;
@@ -143,7 +140,7 @@ unsafe fn sum_rows(w_off: usize, r_off: usize, rows: usize, din: usize) {
                     i16x8_extadd_pairwise_i8x16(v128_load(wj.add(i) as *const v128))));
                 i += 16;
             }
-            *RSUM.as_mut_ptr().add(r_off + j * nb + b) = hsum_i32(acc) as f32;
+            *RSUM.as_mut_ptr().add(l.r + j * nb + b) = hsum_i32(acc) as f32;
         }
     }
 }
@@ -153,17 +150,11 @@ unsafe fn sum_rows(w_off: usize, r_off: usize, rows: usize, din: usize) {
 #[no_mangle]
 pub extern "C" fn prep() {
     if !QUANT_INT8 { return; }
-    unsafe {
-        let mut cq = Cur(0);
-        let mut cr = Cur(0);
-        for _l in 0..L {
-            sum_rows(cq.take(H * H), cr.take(H * (H / BQ)), H, H);
-            sum_rows(cq.take(H * H), cr.take(H * (H / BQ)), H, H);
-            sum_rows(cq.take(H * H), cr.take(H * (H / BQ)), H, H);
-            sum_rows(cq.take(H * H), cr.take(H * (H / BQ)), H, H);
-            sum_rows(cq.take(I * H), cr.take(I * (H / BQ)), I, H);
-            sum_rows(cq.take(H * I), cr.take(H * (I / BQ)), H, I);
-        }
+    let mut c = Cur::new();
+    c.header();
+    for _ in 0..L {
+        let y = c.layer();
+        for l in [&y.q, &y.k, &y.v, &y.ao, &y.fi, &y.fo] { unsafe { sum_rows(l); } }
     }
 }
 
@@ -173,119 +164,91 @@ unsafe fn hsum(v: v128) -> f32 {
         + f32x4_extract_lane::<2>(v) + f32x4_extract_lane::<3>(v)
 }
 
-/// SIMD dot product; k is a multiple of 16 for all supported dims.
-#[inline]
-unsafe fn dot(a: *const f32, b: *const f32, k: usize) -> f32 {
-    let mut acc0 = f32x4_splat(0.0);
-    let mut acc1 = f32x4_splat(0.0);
-    let mut acc2 = f32x4_splat(0.0);
-    let mut acc3 = f32x4_splat(0.0);
-    let mut i = 0;
-    while i < k {
-        acc0 = madd(v128_load(a.add(i) as *const v128),
-                    v128_load(b.add(i) as *const v128), acc0);
-        acc1 = madd(v128_load(a.add(i + 4) as *const v128),
-                    v128_load(b.add(i + 4) as *const v128), acc1);
-        acc2 = madd(v128_load(a.add(i + 8) as *const v128),
-                    v128_load(b.add(i + 8) as *const v128), acc2);
-        acc3 = madd(v128_load(a.add(i + 12) as *const v128),
-                    v128_load(b.add(i + 12) as *const v128), acc3);
-        i += 16;
-    }
-    let s = f32x4_add(f32x4_add(acc0, acc1), f32x4_add(acc2, acc3));
-    f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s)
-        + f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s)
-}
-
 /// Tokens per L1-resident activation panel: the j-loop re-reads the same
 /// panel for every output row, so it must stay cached across the whole
 /// weight sweep. ~32KB of activations (plus the streaming weight rows)
-/// fits every target L1 (48KB Intel, 64KB Zen/Neoverse, 128KB Apple).
+/// fits every target L1 (48KB Intel, 64KB Zen/Neoverse, 128KB Apple). The
+/// widest fp32 rows (intermediate 3072 and up) take 48KB or more, because a
+/// tile needs 4 tokens.
 /// Multiple of 4 to match the register tile; at least 4, at most 64.
 const fn panel_tokens(din_bytes: usize) -> usize {
     let t = (32 * 1024 / din_bytes) & !3;
     if t < 4 { 4 } else if t > 64 { 64 } else { t }
 }
 
-unsafe fn linear(x: *const f32, w_off: usize, b_off: usize, y: *mut f32,
-                 n: usize, din: usize, dout: usize) {
-    let wp = W.as_ptr().add(w_off);
-    let bp = W.as_ptr().add(b_off);
-    // Token-panel blocking: sweep all dout weight rows over one L1-resident
-    // panel of tokens at a time, so activations are read from memory once
-    // per linear and the streamed side is the weights (n/panel passes),
-    // not activations x dout/2 passes. Within a panel, register-block
-    // 2 output rows x 4 tokens: each weight load is reused across 4 tokens
-    // and each activation load across 2 rows (0.75 loads per madd vs 2
-    // unblocked) - the kernel is bound by loads, not compute. Each
-    // (row,token) pair accumulates in its own single chain, in weight order,
-    // so results do not depend on either level of blocking.
-    let tp = panel_tokens(din * 4);
-    let mut t0 = 0;
-    while t0 < n {
-        let t1 = if t0 + tp <= n { t0 + tp } else { n };
-        linear_panel(x, wp, bp, y, t0, t1, din, dout);
-        t0 = t1;
+/// Weight rows per block: as many as fit 256 KB, so a block stays in L2 while
+/// every token panel goes over it. A multiple of 4, for the register tile.
+const fn block_rows(din_bytes: usize) -> usize {
+    let r = (256 * 1024 / din_bytes) & !3;
+    if r < 4 { 4 } else { r }
+}
+
+/// Call f(t0, t1, j0, j1) for every panel of tokens t0..t1 against every block
+/// of weight rows j0..j1. Each output value is computed by one call, so the
+/// blocking does not change any result.
+#[inline(always)]
+fn for_blocks(n: usize, dout: usize, din_bytes: usize, mut f: impl FnMut(usize, usize, usize, usize)) {
+    let (tp, jp) = (panel_tokens(din_bytes), block_rows(din_bytes));
+    let mut j0 = 0;
+    while j0 < dout {
+        let j1 = (j0 + jp).min(dout);
+        let mut t0 = 0;
+        while t0 < n {
+            let t1 = (t0 + tp).min(n);
+            f(t0, t1, j0, j1);
+            t0 = t1;
+        }
+        j0 = j1;
     }
 }
 
-#[inline]
-unsafe fn linear_panel(x: *const f32, wp: *const f32, bp: *const f32,
-                       y: *mut f32, t0: usize, t1: usize,
-                       din: usize, dout: usize) {
-    let mut j = 0;
-    while j + 2 <= dout {
-        let wj0 = wp.add(j * din);
-        let wj1 = wp.add((j + 1) * din);
-        let (bj0, bj1) = (*bp.add(j), *bp.add(j + 1));
-        let mut t = t0;
-        while t + 4 <= t1 {
-            let (x0, x1, x2, x3) = (x.add(t * din), x.add((t + 1) * din),
-                                    x.add((t + 2) * din), x.add((t + 3) * din));
-            let mut a00 = f32x4_splat(0.0); let mut a01 = f32x4_splat(0.0);
-            let mut a10 = f32x4_splat(0.0); let mut a11 = f32x4_splat(0.0);
-            let mut a20 = f32x4_splat(0.0); let mut a21 = f32x4_splat(0.0);
-            let mut a30 = f32x4_splat(0.0); let mut a31 = f32x4_splat(0.0);
-            let mut i = 0;
-            while i < din {
-                let w0 = v128_load(wj0.add(i) as *const v128);
-                let w1 = v128_load(wj1.add(i) as *const v128);
-                let mut xv;
-                xv = v128_load(x0.add(i) as *const v128);
-                a00 = madd(w0, xv, a00); a01 = madd(w1, xv, a01);
-                xv = v128_load(x1.add(i) as *const v128);
-                a10 = madd(w0, xv, a10); a11 = madd(w1, xv, a11);
-                xv = v128_load(x2.add(i) as *const v128);
-                a20 = madd(w0, xv, a20); a21 = madd(w1, xv, a21);
-                xv = v128_load(x3.add(i) as *const v128);
-                a30 = madd(w0, xv, a30); a31 = madd(w1, xv, a31);
-                i += 4;
+/// The fp32 register tile takes 4 tokens by 4 output rows, or by 2. Four rows
+/// need 16 accumulators plus the loaded values: fast with the 32 SIMD registers
+/// of Arm, but x86 has 16 and spills, which made it up to 20% slower than two
+/// rows. wasm cannot see the CPU, so the loader says which one to use. The
+/// result is the same, bit for bit.
+static mut WIDE_TILE: bool = false;
+#[no_mangle]
+pub extern "C" fn set_wide_tile(on: i32) { unsafe { WIDE_TILE = on != 0; } }
+
+unsafe fn linear(l: &Linear, x: *const f32, y: *mut f32, n: usize) {
+    if WIDE_TILE { linear_rows::<4>(l, x, y, n) } else { linear_rows::<2>(l, x, y, n) }
+}
+
+unsafe fn linear_rows<const ROWS: usize>(l: &Linear, x: *const f32, y: *mut f32, n: usize) {
+    let (din, dout) = (l.din, l.dout);
+    for_blocks(n, dout, din * 4, |t0, t1, j0, j1| {
+        for j in (j0..j1).step_by(ROWS) {
+            let (w, b) = (W.as_ptr().add(l.w + j * din), W.as_ptr().add(l.b + j));
+            for t in (t0..t1).step_by(4) {
+                let (xt, yt) = (x.add(t * din), y.add(t * dout + j));
+                match t1 - t {
+                    1 => linear_tile::<1, ROWS>(xt, w, b, yt, din, dout),
+                    2 => linear_tile::<2, ROWS>(xt, w, b, yt, din, dout),
+                    3 => linear_tile::<3, ROWS>(xt, w, b, yt, din, dout),
+                    _ => linear_tile::<4, ROWS>(xt, w, b, yt, din, dout),
+                }
             }
-            *y.add(t * dout + j) = bj0 + hsum(a00);
-            *y.add(t * dout + j + 1) = bj1 + hsum(a01);
-            *y.add((t + 1) * dout + j) = bj0 + hsum(a10);
-            *y.add((t + 1) * dout + j + 1) = bj1 + hsum(a11);
-            *y.add((t + 2) * dout + j) = bj0 + hsum(a20);
-            *y.add((t + 2) * dout + j + 1) = bj1 + hsum(a21);
-            *y.add((t + 3) * dout + j) = bj0 + hsum(a30);
-            *y.add((t + 3) * dout + j + 1) = bj1 + hsum(a31);
-            t += 4;
         }
-        while t < t1 {
-            *y.add(t * dout + j) = bj0 + dot(x.add(t * din), wj0, din);
-            *y.add(t * dout + j + 1) = bj1 + dot(x.add(t * din), wj1, din);
-            t += 1;
+    });
+}
+
+/// T tokens by ROWS output rows. Each pair has its own accumulator, which
+/// adds in weight order, so a result does not depend on T or ROWS.
+#[inline(always)]
+unsafe fn linear_tile<const T: usize, const ROWS: usize>(
+    x: *const f32, w: *const f32, b: *const f32, y: *mut f32, din: usize, dout: usize) {
+    let mut acc = [[f32x4_splat(0.0); ROWS]; T];
+    for i in (0..din).step_by(4) {
+        let mut wv = [f32x4_splat(0.0); ROWS];
+        for j in 0..ROWS { wv[j] = v128_load(w.add(j * din + i) as *const v128); }
+        for t in 0..T {
+            let xv = v128_load(x.add(t * din + i) as *const v128);
+            for j in 0..ROWS { acc[t][j] = madd(wv[j], xv, acc[t][j]); }
         }
-        j += 2;
     }
-    while j < dout {
-        // dout is a multiple of 16 for every registered model; kept for safety
-        let wj = wp.add(j * din);
-        let bj = *bp.add(j);
-        for t in t0..t1 {
-            *y.add(t * dout + j) = bj + dot(x.add(t * din), wj, din);
-        }
-        j += 1;
+    for t in 0..T {
+        for j in 0..ROWS { *y.add(t * dout + j) = *b.add(j) + hsum(acc[t][j]); }
     }
 }
 
@@ -355,108 +318,66 @@ unsafe fn rdot(w: v128, a: v128, acc: v128) -> v128 {
     i32x4_relaxed_dot_i8x16_i7x16_add(w, a, acc)
 }
 
-/// one BQ-block of the u8-activation x int8-weight dot product, in the
-/// integer domain. The caller applies the block scale and offset.
-#[inline]
-unsafe fn dot_q8_blk(a: *const u8, w: *const i8) -> i32 {
-    #[cfg(target_feature = "relaxed-simd")]
-    {
-        let mut acc = i32x4_splat(0);
-        let mut i = 0;
-        while i < BQ {
-            let wv = v128_load(w.add(i) as *const v128);
-            let av = v128_load(a.add(i) as *const v128);
-            acc = rdot(wv, av, acc);
-            i += 16;
-        }
-        hsum_i32(acc)
-    }
-    #[cfg(not(target_feature = "relaxed-simd"))]
-    {
-        let mut acc0 = i32x4_splat(0);
-        let mut acc1 = i32x4_splat(0);
-        let mut i = 0;
-        while i < BQ {
-            let av = v128_load(a.add(i) as *const v128);
-            let wv = v128_load(w.add(i) as *const v128);
-            acc0 = i32x4_add(acc0, i32x4_dot_i16x8(
-                u16x8_extend_low_u8x16(av), i16x8_extend_low_i8x16(wv)));
-            acc1 = i32x4_add(acc1, i32x4_dot_i16x8(
-                u16x8_extend_high_u8x16(av), i16x8_extend_high_i8x16(wv)));
-            i += 16;
-        }
-        hsum_i32(i32x4_add(acc0, acc1))
-    }
-}
-
-/// full-row dot for the tail paths: sum over blocks of
-/// ascale_b*dot(wq_b,xq_b) + xmin_b*rowsum_b
-#[inline]
-unsafe fn dot_q8(a: *const u8, w: *const i8, cs: *const f32, cm: *const f32,
-                 rs: *const f32, nb: usize) -> f32 {
-    let mut y = 0.0f32;
-    for b in 0..nb {
-        y += *cs.add(b) * dot_q8_blk(a.add(b * BQ), w.add(b * BQ)) as f32
-            + *cm.add(b) * *rs.add(b);
-    }
-    y
+/// The same with exact baseline instructions, for u8 activations.
+#[cfg(not(target_feature = "relaxed-simd"))]
+#[inline(always)]
+unsafe fn rdot(w: v128, a: v128, acc: v128) -> v128 {
+    let lo = i32x4_dot_i16x8(u16x8_extend_low_u8x16(a), i16x8_extend_low_i8x16(w));
+    let hi = i32x4_dot_i16x8(u16x8_extend_high_u8x16(a), i16x8_extend_high_i8x16(w));
+    i32x4_add(i32x4_add(acc, lo), hi)
 }
 
 /// weight-only int8 linear over per-token per-block u8 activations (call
 /// quant_rows on the f32 input first; reads XQ/ASCALE/AMIN). Weight rows
-/// live in QW as int8, W holds one f32 scale per output row (s_off) and the
-/// bias (b_off); RSUM (from rs_off, filled by prep) folds the activation
+/// live in QW as int8, W holds one f32 scale per output row and the
+/// bias; RSUM (filled by prep) folds the activation
 /// offsets back in: y = b + wscale * sum_b(ascale_b*dot(wq_b,xq_b) +
 /// xmin_b*rowsum_b). Each block's integer dot runs in the integer domain -
 /// i32x4.dot_i16x8_s on baseline SIMD, the relaxed i8 dot (SDOT/VNNI, 16
 /// madds per instruction) with +relaxed-simd - and is folded into f32x4
 /// accumulators with one convert+madd per block. Register-blocks 2 output
-/// rows x 4 tokens as in linear(). Integer accumulation is associative and
-/// the f32 fold happens once per block in block order, so results do not
-/// depend on the register blocking.
-unsafe fn linear_q8(w_off: usize, rs_off: usize, s_off: usize, b_off: usize,
-                    y: *mut f32, n: usize, din: usize, dout: usize) {
-    let wp = QW.0.as_ptr().add(w_off);
-    let rp = RSUM.as_ptr().add(rs_off);
-    let sp = W.as_ptr().add(s_off);
-    let bp = W.as_ptr().add(b_off);
-    // token-panel blocking exactly as in linear(): the quantized panel
-    // (1 byte per element) stays L1-resident across the full weight sweep
-    let tp = panel_tokens(din);
-    let mut t0 = 0;
-    while t0 < n {
-        let t1 = if t0 + tp <= n { t0 + tp } else { n };
-        linear_q8_panel(wp, rp, sp, bp, y, t0, t1, din, dout);
-        t0 = t1;
-    }
+/// rows x 4 tokens. Integer accumulation is associative and the f32 fold
+/// happens once per block in block order, so results do not depend on the
+/// register blocking.
+unsafe fn linear_q8(l: &Linear, y: *mut f32, n: usize) {
+    let (din, dout) = (l.din, l.dout);
+    let (w, r) = (QW.0.as_ptr().add(l.w), RSUM.as_ptr().add(l.r));
+    let (s, b) = (W.as_ptr().add(l.s), W.as_ptr().add(l.b));
+    // a quantized activation is 1 byte, so panels and blocks hold more rows
+    for_blocks(n, dout, din, |t0, t1, j0, j1| {
+        linear_q8_panel(w, r, s, b, y, t0, t1, j0, j1, din, dout);
+    });
 }
 
+/// xmin_b * rowsum_b summed over blocks, one token against one weight row: a
+/// tiny nb-long dot product, 4 lanes at a time (nb can be as small as 1, so
+/// the scalar tail may be the whole loop)
+#[inline(always)]
+unsafe fn mincorr(cm: *const f32, rs: *const f32, nb: usize) -> f32 {
+    let mut acc = f32x4_splat(0.0);
+    let mut b = 0;
+    while b + 4 <= nb {
+        acc = madd(v128_load(cm.add(b) as *const v128),
+                   v128_load(rs.add(b) as *const v128), acc);
+        b += 4;
+    }
+    let mut s = hsum(acc);
+    while b < nb { s += *cm.add(b) * *rs.add(b); b += 1; }
+    s
+}
+
+/// Output rows j0..j1 for tokens t0..t1: tiles of 4 tokens x 2 rows, written
+/// out by hand. The generic tile below does the same work for the last 1 to 3
+/// tokens; used for all of them it was 2-17% slower in plv8's V8 11.5.
 #[inline]
 unsafe fn linear_q8_panel(wp: *const i8, rp: *const f32, sp: *const f32,
                           bp: *const f32, y: *mut f32, t0: usize, t1: usize,
-                          din: usize, dout: usize) {
+                          j0: usize, j1: usize, din: usize, dout: usize) {
     let nb = din / BQ;
     let xq = XQ.0.as_ptr();
     let asc = ASCALE.as_ptr();
     let amn = AMIN.as_ptr();
-    // xmin_b * rowsum_b summed over blocks, one token row against one
-    // weight row: a tiny nb-long dot product, 4 lanes at a time (nb can be
-    // as small as 3, so the scalar tail may be the whole loop)
-    #[inline(always)]
-    unsafe fn mincorr(cm: *const f32, rs: *const f32, nb: usize) -> f32 {
-        let mut acc = f32x4_splat(0.0);
-        let mut b = 0;
-        while b + 4 <= nb {
-            acc = madd(v128_load(cm.add(b) as *const v128),
-                       v128_load(rs.add(b) as *const v128), acc);
-            b += 4;
-        }
-        let mut s = hsum(acc);
-        while b < nb { s += *cm.add(b) * *rs.add(b); b += 1; }
-        s
-    }
-    let mut j = 0;
-    while j + 2 <= dout {
+    for j in (j0..j1).step_by(2) {
         let wj0 = wp.add(j * din);
         let wj1 = wp.add((j + 1) * din);
         let (sj0, sj1) = (*sp.add(j), *sp.add(j + 1));
@@ -560,26 +481,47 @@ unsafe fn linear_q8_panel(wp: *const i8, rp: *const f32, sp: *const f32,
                 bj1 + sj1 * (hsum(y31) + mincorr(amn.add((t + 3) * nb), rj1, nb));
             t += 4;
         }
-        while t < t1 {
-            let (cst, cmt) = (asc.add(t * nb), amn.add(t * nb));
-            *y.add(t * dout + j) =
-                bj0 + sj0 * dot_q8(xq.add(t * din), wj0, cst, cmt, rj0, nb);
-            *y.add(t * dout + j + 1) =
-                bj1 + sj1 * dot_q8(xq.add(t * din), wj1, cst, cmt, rj1, nb);
-            t += 1;
+        if t < t1 {   // y + t * dout would leave the buffer after the last token
+            let yt = y.add(t * dout + j);
+            let (rj, sj, bj) = (rp.add(j * nb), sp.add(j), bp.add(j));
+            match t1 - t {
+                1 => linear_q8_tile::<1>(t, wj0, rj, sj, bj, yt, din, dout),
+                2 => linear_q8_tile::<2>(t, wj0, rj, sj, bj, yt, din, dout),
+                _ => linear_q8_tile::<3>(t, wj0, rj, sj, bj, yt, din, dout),
+            }
         }
-        j += 2;
     }
-    while j < dout {
-        // dout is a multiple of 16 for every registered model; kept for safety
-        let wj = wp.add(j * din);
-        let (sj, bj) = (*sp.add(j), *bp.add(j));
-        let rj = rp.add(j * nb);
-        for t in t0..t1 {
-            *y.add(t * dout + j) = bj + sj * dot_q8(
-                xq.add(t * din), wj, asc.add(t * nb), amn.add(t * nb), rj, nb);
+}
+
+/// T tokens (from token t0) by 2 output rows.
+#[inline(always)]
+unsafe fn linear_q8_tile<const T: usize>(t0: usize, w: *const i8, r: *const f32,
+                                         s: *const f32, bias: *const f32, y: *mut f32,
+                                         din: usize, dout: usize) {
+    let nb = din / BQ;
+    let x = XQ.0.as_ptr().add(t0 * din);
+    let (asc, amn) = (ASCALE.as_ptr().add(t0 * nb), AMIN.as_ptr().add(t0 * nb));
+    let mut sum = [[f32x4_splat(0.0); 2]; T];
+    for b in 0..nb {
+        let mut acc = [[i32x4_splat(0); 2]; T];
+        for i in (b * BQ..(b + 1) * BQ).step_by(16) {
+            let mut wv = [i32x4_splat(0); 2];
+            for j in 0..2 { wv[j] = v128_load(w.add(j * din + i) as *const v128); }
+            for t in 0..T {
+                let xv = v128_load(x.add(t * din + i) as *const v128);
+                for j in 0..2 { acc[t][j] = rdot(wv[j], xv, acc[t][j]); }
+            }
         }
-        j += 1;
+        for t in 0..T {
+            let scale = f32x4_splat(*asc.add(t * nb + b));
+            for j in 0..2 { sum[t][j] = madd(f32x4_convert_i32x4(acc[t][j]), scale, sum[t][j]); }
+        }
+    }
+    for t in 0..T {
+        for j in 0..2 {
+            *y.add(t * dout + j) = *bias.add(j) + *s.add(j)
+                * (hsum(sum[t][j]) + mincorr(amn.add(t * nb), r.add(j * nb), nb));
+        }
     }
 }
 
@@ -635,43 +577,86 @@ unsafe fn add_residual_ln(res: *mut f32, g_off: usize, b_off: usize, n: usize) {
     }
 }
 
+/// T rows by 8 columns of a matrix product: out[t][c] = sum_i a[t][i] * b[i][c],
+/// strides in elements.
+#[inline(always)]
+unsafe fn mul_tile<const T: usize>(a: *const f32, sa: usize, b: *const f32, sb: usize,
+                                   k: usize, out: *mut f32, so: usize) {
+    let mut acc = [[f32x4_splat(0.0); 2]; T];
+    for i in 0..k {
+        let b0 = v128_load(b.add(i * sb) as *const v128);
+        let b1 = v128_load(b.add(i * sb + 4) as *const v128);
+        for t in 0..T {
+            let av = v128_load32_splat(a.add(t * sa + i) as *const u32);
+            acc[t][0] = madd(av, b0, acc[t][0]);
+            acc[t][1] = madd(av, b1, acc[t][1]);
+        }
+    }
+    for t in 0..T {
+        v128_store(out.add(t * so) as *mut v128, acc[t][0]);
+        v128_store(out.add(t * so + 4) as *mut v128, acc[t][1]);
+    }
+}
+
+/// Self-attention of T query rows, one head. KT holds the head's keys with one
+/// token per column, so scores and output are both plain matrix products.
+#[inline(always)]
+unsafe fn attend<const T: usize>(q: *const f32, v: *const f32, out: *mut f32, n: usize) {
+    let n8 = (n + 7) & !7;
+    let sp = SCORES.as_mut_ptr();
+    let mut s = 0;
+    while s < n8 {
+        mul_tile::<T>(q, H, KT.as_ptr().add(s), NS, DH, sp.add(s), NS);
+        s += 8;
+    }
+    let scale = f32x4_splat(1.0 / sqrtf(DH as f32));
+    for t in 0..T {
+        let row = sp.add(t * NS);
+        for s in n..n8 { *row.add(s) = f32::NEG_INFINITY; } // softmax weight 0
+        let mut mx = f32x4_splat(f32::NEG_INFINITY);
+        let mut s = 0;
+        while s < n8 {
+            mx = f32x4_pmax(mx, v128_load(row.add(s) as *const v128));
+            s += 4;
+        }
+        mx = f32x4_pmax(mx, i32x4_shuffle::<2, 3, 0, 1>(mx, mx));
+        mx = f32x4_pmax(mx, i32x4_shuffle::<1, 0, 3, 2>(mx, mx));
+        let mut sum = f32x4_splat(0.0);
+        s = 0;
+        while s < n8 {
+            let p = row.add(s) as *mut v128;
+            let e = exp_f32x4(f32x4_mul(f32x4_sub(v128_load(p), mx), scale));
+            v128_store(p, e);
+            sum = f32x4_add(sum, e);
+            s += 4;
+        }
+        let inv = f32x4_splat(1.0 / hsum(sum));
+        s = 0;
+        while s < n8 {
+            let p = row.add(s) as *mut v128;
+            v128_store(p, f32x4_mul(v128_load(p), inv));
+            s += 4;
+        }
+    }
+    let mut c = 0;
+    while c < DH {
+        mul_tile::<T>(sp, NS, v.add(c), H, n, out.add(c), H);
+        c += 8;
+    }
+}
+
 unsafe fn attention(n: usize) {
-    let scale = 1.0 / sqrtf(DH as f32);
     for h in 0..HEADS {
         let ho = h * DH;
-        for t in 0..n {
-            let qp = Q.as_ptr().add(t * H + ho);
-            let mut mx = f32::NEG_INFINITY;
-            for s in 0..n {
-                let v = dot(qp, K.as_ptr().add(s * H + ho), DH) * scale;
-                SCORES[s] = v;
-                if v > mx { mx = v; }
-            }
-            // exp in 4-lane chunks (SCORES has 3 spill lanes past MAXN;
-            // lanes at n.. hold garbage and are never summed or read)
-            let mv = f32x4_splat(mx);
-            let mut s4 = 0;
-            while s4 < n {
-                let sp = SCORES.as_mut_ptr().add(s4);
-                v128_store(sp as *mut v128,
-                           exp_f32x4(f32x4_sub(v128_load(sp as *const v128), mv)));
-                s4 += 4;
-            }
-            let mut sum = 0.0f32;
-            for s in 0..n { sum += SCORES[s]; }
-            let inv = 1.0 / sum;
-            let mut acc = [f32x4_splat(0.0); DH / 4];
-            for s in 0..n {
-                let p = f32x4_splat(SCORES[s] * inv);
-                let vp = VA.as_ptr().add(s * H + ho);
-                for j in 0..DH / 4 {
-                    acc[j] = madd(p, v128_load(vp.add(4 * j) as *const v128), acc[j]);
-                }
-            }
-            let ap = ATT.as_mut_ptr().add(t * H + ho);
-            for j in 0..DH / 4 {
-                v128_store(ap.add(4 * j) as *mut v128, acc[j]);
-            }
+        for s in 0..n {
+            for d in 0..DH { KT[d * NS + s] = K[s * H + ho + d]; }
+        }
+        let vp = VA.as_ptr().add(ho);
+        let mut t = 0;
+        while t < n {
+            let (qp, op) = (Q.as_ptr().add(t * H + ho), ATT.as_mut_ptr().add(t * H + ho));
+            if n - t >= 4 { attend::<4>(qp, vp, op, n); t += 4; }
+            else { attend::<1>(qp, vp, op, n); t += 1; }
         }
     }
 }
@@ -706,44 +691,45 @@ unsafe fn exp_f32x4(x0: v128) -> v128 {
     f32x4_mul(f32x4_mul(y, i32x4_shl(hi, 23)), i32x4_shl(lo, 23))
 }
 
+// erf numerator coefficients (odd polynomial), highest degree first
+const A: [f64; 6] = [
+    2.123732201653183437883853912353515625e-06,
+    2.861979592125862836837768554687500000e-04,
+    3.658048342913389205932617187500000000e-03,
+    5.243302136659622192382812500000000000e-02,
+    1.874160766601562500000000000000000000e-01,
+    1.128379106521606445312500000000000000e+00,
+];
+// erf denominator coefficients (even polynomial), highest degree first
+const B: [f64; 6] = [
+    3.89185734093189239501953125000e-05,
+    1.14329601638019084930419921875e-03,
+    1.47520881146192550659179687500e-02,
+    1.12945675849914550781250000000e-01,
+    4.99425798654556274414062500000e-01,
+    1.0,
+];
+
 /// Vectorized erf, the 11/10-degree rational interpolant from Eigen
 /// (generic_fast_erf<float>, 3 ulp on normalized floats): erf(x) =
 /// clamp(x * P5(x^2) / Q5(x^2), -1, 1) with x^2 clamped to 16 so the
 /// rational stays finite where erf has already saturated in f32.
 #[inline(always)]
 unsafe fn erf_f32x4(x: v128) -> v128 {
-    // numerator coefficients (odd polynomial), highest degree first
-    const A: [f32; 6] = [
-        2.123732201653183437883853912353515625e-06,
-        2.861979592125862836837768554687500000e-04,
-        3.658048342913389205932617187500000000e-03,
-        5.243302136659622192382812500000000000e-02,
-        1.874160766601562500000000000000000000e-01,
-        1.128379106521606445312500000000000000e+00,
-    ];
-    // denominator coefficients (even polynomial), highest degree first
-    const B: [f32; 6] = [
-        3.89185734093189239501953125000e-05,
-        1.14329601638019084930419921875e-03,
-        1.47520881146192550659179687500e-02,
-        1.12945675849914550781250000000e-01,
-        4.99425798654556274414062500000e-01,
-        1.0,
-    ];
     let x2 = f32x4_pmin(f32x4_splat(16.0), f32x4_mul(x, x));
-    let mut p = f32x4_splat(A[0]);
-    p = madd(x2, p, f32x4_splat(A[1]));
-    p = madd(x2, p, f32x4_splat(A[2]));
-    p = madd(x2, p, f32x4_splat(A[3]));
-    p = madd(x2, p, f32x4_splat(A[4]));
-    p = madd(x2, p, f32x4_splat(A[5]));
+    let mut p = f32x4_splat(A[0] as f32);
+    p = madd(x2, p, f32x4_splat(A[1] as f32));
+    p = madd(x2, p, f32x4_splat(A[2] as f32));
+    p = madd(x2, p, f32x4_splat(A[3] as f32));
+    p = madd(x2, p, f32x4_splat(A[4] as f32));
+    p = madd(x2, p, f32x4_splat(A[5] as f32));
     p = f32x4_mul(x, p);
-    let mut q = f32x4_splat(B[0]);
-    q = madd(x2, q, f32x4_splat(B[1]));
-    q = madd(x2, q, f32x4_splat(B[2]));
-    q = madd(x2, q, f32x4_splat(B[3]));
-    q = madd(x2, q, f32x4_splat(B[4]));
-    q = madd(x2, q, f32x4_splat(B[5]));
+    let mut q = f32x4_splat(B[0] as f32);
+    q = madd(x2, q, f32x4_splat(B[1] as f32));
+    q = madd(x2, q, f32x4_splat(B[2] as f32));
+    q = madd(x2, q, f32x4_splat(B[3] as f32));
+    q = madd(x2, q, f32x4_splat(B[4] as f32));
+    q = madd(x2, q, f32x4_splat(B[5] as f32));
     let r = f32x4_div(p, q);
     f32x4_pmax(f32x4_pmin(r, f32x4_splat(1.0)), f32x4_splat(-1.0))
 }
@@ -751,30 +737,14 @@ unsafe fn erf_f32x4(x: v128) -> v128 {
 /// Same rational, evaluated in f64 two lanes at a time. Without FMA the
 /// f32 evaluation is a shade too loose for the int8 models: the ~1e-7
 /// wobble flips activation-quantization roundings and the flips compound
-/// over deep models (measured as worst-case cosine 0.9958 vs 0.9968 on
-/// bge-m3-int8). f64 arithmetic puts the rational within half an ulp of
-/// its true value, tighter than scalar libm, at about a quarter of its
-/// cost. Only the int8 baseline kernel needs this; relaxed builds get the
-/// same tightness from FMA.
+/// over deep models (seen in the worst case of bge-m3-int8). f64
+/// arithmetic puts the rational within half an ulp of its true value,
+/// tighter than scalar libm, at about a quarter of its cost. Only the int8
+/// baseline kernel needs this; relaxed builds get the same tightness from
+/// FMA.
 #[cfg(not(target_feature = "relaxed-simd"))]
 #[inline(always)]
 unsafe fn erf_f32x4_f64(x: v128) -> v128 {
-    const A: [f64; 6] = [
-        2.123732201653183437883853912353515625e-06,
-        2.861979592125862836837768554687500000e-04,
-        3.658048342913389205932617187500000000e-03,
-        5.243302136659622192382812500000000000e-02,
-        1.874160766601562500000000000000000000e-01,
-        1.128379106521606445312500000000000000e+00,
-    ];
-    const B: [f64; 6] = [
-        3.89185734093189239501953125000e-05,
-        1.14329601638019084930419921875e-03,
-        1.47520881146192550659179687500e-02,
-        1.12945675849914550781250000000e-01,
-        4.99425798654556274414062500000e-01,
-        1.0,
-    ];
     #[inline(always)]
     unsafe fn half(xd: v128) -> v128 {
         let x2 = f64x2_pmin(f64x2_splat(16.0), f64x2_mul(xd, xd));
@@ -820,9 +790,55 @@ unsafe fn gelu_rows(x: *mut f32, n4: usize) {
     }
 }
 
-struct Cur(usize);
+/// Offsets of one linear: weights (in QW for int8, else W), bias, and for int8
+/// the row scales in W and the row sums in RSUM.
+struct Linear { din: usize, dout: usize, w: usize, b: usize, s: usize, r: usize }
+struct Norm { g: usize, b: usize }
+struct Layer { q: Linear, k: Linear, v: Linear, ao: Linear, an: Norm, fi: Linear, fo: Linear, fnorm: Norm }
+
+/// Cursor over the weight file, the only description of its layout: positions
+/// in W, QW and RSUM. Region sizes, prep() and forward() all come from it.
+struct Cur { f: usize, q: usize, r: usize }
 impl Cur {
-    fn take(&mut self, n: usize) -> usize { let o = self.0; self.0 += n; o }
+    const fn new() -> Cur { Cur { f: 0, q: 0, r: 0 } }
+    const fn take(&mut self, n: usize) -> usize { let o = self.f; self.f += n; o }
+    const fn norm(&mut self) -> Norm { Norm { g: self.take(H), b: self.take(H) } }
+    const fn linear(&mut self, din: usize, dout: usize) -> Linear {
+        if QUANT_INT8 {
+            let (w, r) = (self.q, self.r);
+            self.q += din * dout;
+            self.r += dout * (din / BQ);
+            Linear { din, dout, w, r, s: self.take(dout), b: self.take(dout) }
+        } else {
+            Linear { din, dout, w: self.take(din * dout), b: self.take(dout), s: 0, r: 0 }
+        }
+    }
+    /// (positions, type, embedding LayerNorm, word scales of int8)
+    const fn header(&mut self) -> (usize, usize, Norm, usize) {
+        (self.take(P * H), self.take(H), self.norm(), self.take(if QUANT_INT8 { V } else { 0 }))
+    }
+    const fn layer(&mut self) -> Layer {
+        Layer { q: self.linear(H, H), k: self.linear(H, H), v: self.linear(H, H),
+                ao: self.linear(H, H), an: self.norm(),
+                fi: self.linear(H, I), fo: self.linear(I, H), fnorm: self.norm() }
+    }
+}
+const END: Cur = {
+    let mut c = Cur::new();
+    c.header();
+    let mut l = 0;
+    while l < L { c.layer(); l += 1; }
+    c
+};
+
+/// Run linears that share one input.
+#[inline(always)]
+unsafe fn dense<const N: usize>(x: *const f32, n: usize, outs: [(&Linear, *mut f32); N]) {
+    if QUANT_INT8 { quant_rows(x, n, outs[0].0.din); }
+    for (l, y) in outs {
+        if QUANT_INT8 { linear_q8(l, y, n); }
+        else { linear(l, x, y, n); }
+    }
 }
 
 /// Position row per token, as HF computes it. BERT (POS_OFFSET 0) counts
@@ -848,99 +864,32 @@ pub extern "C" fn forward(n_tokens: i32) {
             for d in 0..H { OUT[d] = 0.0; }
             return;
         }
-        let mut c = Cur(0); // cursor into the rest region; word table is separate
-        let pos = c.take(P * H);
-        let typ = c.take(H);
-        let eg = c.take(H);
-        let eb = c.take(H);
-        let wsc = if QUANT_INT8 { c.take(V) } else { 0 }; // per-vocab-row word scales
+        let mut c = Cur::new();
+        let (pos, typ, en, wsc) = c.header();
 
         let mut ps = Positions(0);
-        if QUANT_INT8 {
-            let word = WORD_BASE as *const i8;
-            for t in 0..n {
-                let id = (IDS[t] as usize).min(V - 1);
-                let pt = ps.next(id);
-                let s = W[wsc + id];
-                let wr = word.add(id * H);
-                let xr = X.as_mut_ptr().add(t * H);
-                for d in 0..H {
-                    *xr.add(d) = s * (*wr.add(d) as f32)
-                        + W[pos + pt * H + d]
-                        + W[typ + d];
-                }
-                ln_row(xr, eg, eb);
+        for t in 0..n {
+            let id = (IDS[t] as usize).min(V - 1);
+            let pt = ps.next(id);
+            let xr = X.as_mut_ptr().add(t * H);
+            for d in 0..H {
+                let w = if QUANT_INT8 { W[wsc + id] * *(WORD_BASE as *const i8).add(id * H + d) as f32 }
+                        else { *(WORD_BASE as *const f32).add(id * H + d) };
+                *xr.add(d) = w + W[pos + pt * H + d] + W[typ + d];
             }
-        } else {
-            let word = WORD_BASE as *const f32;
-            for t in 0..n {
-                let id = (IDS[t] as usize).min(V - 1);
-                let pt = ps.next(id);
-                let xr = X.as_mut_ptr().add(t * H);
-                for d in 0..H {
-                    *xr.add(d) = *word.add(id * H + d)
-                        + W[pos + pt * H + d]
-                        + W[typ + d];
-                }
-                ln_row(xr, eg, eb);
-            }
+            ln_row(xr, en.g, en.b);
         }
 
-        let mut cq = Cur(0); // byte cursor into the QW int8 region
-        let mut cr = Cur(0); // row cursor into RSUM (parallel to cq)
         for _l in 0..L {
-            if QUANT_INT8 {
-                let qs = c.take(H); let qb = c.take(H);
-                let ks = c.take(H); let kb = c.take(H);
-                let vs = c.take(H); let vb = c.take(H);
-                let aos = c.take(H); let aob = c.take(H);
-                let ag = c.take(H); let ab = c.take(H);
-                let fis = c.take(I); let fib = c.take(I);
-                let fos = c.take(H); let fob = c.take(H);
-                let fg = c.take(H); let fb = c.take(H);
-                let qw = cq.take(H * H); let kw = cq.take(H * H); let vw = cq.take(H * H);
-                let aow = cq.take(H * H); let fiw = cq.take(I * H); let fow = cq.take(H * I);
-                let qr = cr.take(H * (H / BQ)); let kr = cr.take(H * (H / BQ));
-                let vr = cr.take(H * (H / BQ)); let aor = cr.take(H * (H / BQ));
-                let fir = cr.take(I * (H / BQ)); let fo_r = cr.take(H * (I / BQ));
-
-                quant_rows(X.as_ptr(), n, H);
-                linear_q8(qw, qr, qs, qb, Q.as_mut_ptr(), n, H, H);
-                linear_q8(kw, kr, ks, kb, K.as_mut_ptr(), n, H, H);
-                linear_q8(vw, vr, vs, vb, VA.as_mut_ptr(), n, H, H);
-                attention(n);
-                quant_rows(ATT.as_ptr(), n, H);
-                linear_q8(aow, aor, aos, aob, PROJ.as_mut_ptr(), n, H, H);
-                add_residual_ln(X.as_mut_ptr(), ag, ab, n);
-
-                quant_rows(X.as_ptr(), n, H);
-                linear_q8(fiw, fir, fis, fib, FFN1.as_mut_ptr(), n, H, I);
-                gelu_rows(FFN1.as_mut_ptr(), n * I);
-                quant_rows(FFN1.as_ptr(), n, I);
-                linear_q8(fow, fo_r, fos, fob, PROJ.as_mut_ptr(), n, I, H);
-                add_residual_ln(X.as_mut_ptr(), fg, fb, n);
-            } else {
-                let qw = c.take(H * H); let qb = c.take(H);
-                let kw = c.take(H * H); let kb = c.take(H);
-                let vw = c.take(H * H); let vb = c.take(H);
-                let aow = c.take(H * H); let aob = c.take(H);
-                let ag = c.take(H); let ab = c.take(H);
-                let fiw = c.take(I * H); let fib = c.take(I);
-                let fow = c.take(H * I); let fob = c.take(H);
-                let fg = c.take(H); let fb = c.take(H);
-
-                linear(X.as_ptr(), qw, qb, Q.as_mut_ptr(), n, H, H);
-                linear(X.as_ptr(), kw, kb, K.as_mut_ptr(), n, H, H);
-                linear(X.as_ptr(), vw, vb, VA.as_mut_ptr(), n, H, H);
-                attention(n);
-                linear(ATT.as_ptr(), aow, aob, PROJ.as_mut_ptr(), n, H, H);
-                add_residual_ln(X.as_mut_ptr(), ag, ab, n);
-
-                linear(X.as_ptr(), fiw, fib, FFN1.as_mut_ptr(), n, H, I);
-                gelu_rows(FFN1.as_mut_ptr(), n * I);
-                linear(FFN1.as_ptr(), fow, fob, PROJ.as_mut_ptr(), n, I, H);
-                add_residual_ln(X.as_mut_ptr(), fg, fb, n);
-            }
+            let y = c.layer();
+            dense(X.as_ptr(), n, [(&y.q, Q.as_mut_ptr()), (&y.k, K.as_mut_ptr()), (&y.v, VA.as_mut_ptr())]);
+            attention(n);
+            dense(ATT.as_ptr(), n, [(&y.ao, PROJ.as_mut_ptr())]);
+            add_residual_ln(X.as_mut_ptr(), y.an.g, y.an.b, n);
+            dense(X.as_ptr(), n, [(&y.fi, FFN1.as_mut_ptr())]);
+            gelu_rows(FFN1.as_mut_ptr(), n * I);
+            dense(FFN1.as_ptr(), n, [(&y.fo, PROJ.as_mut_ptr())]);
+            add_residual_ln(X.as_mut_ptr(), y.fnorm.g, y.fnorm.b, n);
         }
 
         // pool + L2 normalize

@@ -8,7 +8,7 @@ same check before it touches a database. Standard library only.
 import sys
 
 # what pgt_load, pgt_embed_ids and bench/node_wasm.js call
-FUNCTIONS = ("rest_ptr", "qw_ptr", "ids_ptr", "out_ptr", "set_word_base",
+FUNCTIONS = ("rest_ptr", "qw_ptr", "ids_ptr", "out_ptr", "set_word_base", "set_wide_tile",
              "n_word_bytes", "n_rest_bytes", "n_qw_bytes", "max_tokens",
              "hidden", "prep", "forward")
 MEMORY = "memory"

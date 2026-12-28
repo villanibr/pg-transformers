@@ -5,7 +5,7 @@
 // throughput protocol in pg_transformers/verify.py (warmup, then tokens/s on
 // long refs and ms/query on short refs).
 //
-//   node bench/node_wasm.js <key> [--flavor baseline|relaxed] [--artifacts dir]
+//   node bench/node_wasm.js <key> [--flavor baseline|relaxed] [--tile wide|narrow] [--artifacts dir]
 //
 // With --embed ids.json (a list of id arrays) it prints the embeddings as JSON
 // and exits, so a kernel can be tested without a database.
@@ -16,7 +16,7 @@ const path = require('path');
 const args = process.argv.slice(2);
 const key = args.find((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--')));
 const flag = n => { const i = args.indexOf('--' + n); return i >= 0 ? args[i + 1] : null; };
-if (!key) { console.error('usage: node bench/node_wasm.js <key> [--flavor baseline|relaxed] [--artifacts dir] [--embed ids.json]'); process.exit(2); }
+if (!key) { console.error('usage: node bench/node_wasm.js <key> [--flavor baseline|relaxed] [--tile wide|narrow] [--artifacts dir] [--embed ids.json]'); process.exit(2); }
 const art = flag('artifacts') || process.env.PGT_ARTIFACTS || path.join(__dirname, '..', 'artifacts');
 
 // same 60-byte relaxed-SIMD probe as pgt_load
@@ -27,7 +27,13 @@ const probe = new Uint8Array([0x00,0x61,0x73,0x6d,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1
   0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
   0xfd,0x85,0x02, 0x1a, 0x0b]);
 const relaxedOk = WebAssembly.validate(probe);
-const use = flag('flavor') || (relaxedOk && fs.existsSync(path.join(art, key + '.relaxed.wasm')) ? 'relaxed' : 'baseline');
+// the same choice as pgt_load: int8 models run relaxed only on Arm
+function autoFlavor() {
+  const quant = JSON.parse(fs.readFileSync(path.join(art, key + '_meta.json'), 'utf8')).quant;
+  const want = relaxedOk && (!quant || process.arch === 'arm64');
+  return want && fs.existsSync(path.join(art, key + '.relaxed.wasm')) ? 'relaxed' : 'baseline';
+}
+const use = flag('flavor') || autoFlavor();
 if (use === 'relaxed' && !relaxedOk) { console.error("this V8 has no relaxed SIMD; use --flavor baseline"); process.exit(1); }
 
 const wasm = fs.readFileSync(path.join(art, use === 'relaxed' ? key + '.relaxed.wasm' : key + '.wasm'));
@@ -47,6 +53,9 @@ const word = fs.readFileSync(path.join(art, key + '_word.bin'));
 if (word.length !== wordBytes) { console.error(`word.bin is ${word.length} bytes, kernel expects ${wordBytes}`); process.exit(1); }
 new Uint8Array(ex.memory.buffer, wordBase, wordBytes).set(word);
 ex.set_word_base(wordBase);
+// kernels built before 0.5 have one tile
+if (ex.set_wide_tile) ex.set_wide_tile((flag('tile') || (process.arch === 'arm64' ? 'wide' : 'narrow')) === 'wide' ? 1 : 0);
+else if (flag('tile')) { console.error('this kernel has no --tile; build it again with kernel/build.sh'); process.exit(1); }
 ex.prep();
 
 const H = ex.hidden(), MAXN = ex.max_tokens();

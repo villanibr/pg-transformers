@@ -42,8 +42,9 @@ fn main() {
         }
     };
     let (h, i_, heads) = (int("hidden"), int("intermediate"), int("heads"));
-    assert!(h % 16 == 0 && i_ % 16 == 0 && (h / heads) % 16 == 0,
-        "hidden, intermediate and hidden/heads must be multiples of 16 (SIMD dot)");
+    assert!(heads > 0 && h > 0 && i_ > 0 && h % (heads * 16) == 0 && i_ % 16 == 0,
+        "hidden, intermediate and hidden/heads must be positive multiples of 16 (SIMD tiles)");
+    assert!(int("max_tokens") > 0, "max_tokens must be positive");
     let pooling = m.get("pooling").and_then(|v| v.as_str()).expect("pooling missing");
     assert!(pooling == "cls" || pooling == "mean", "pooling must be 'cls' or 'mean'");
     let quant = m.get("quant").and_then(|v| v.as_str()).unwrap_or("");

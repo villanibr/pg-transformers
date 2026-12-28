@@ -11,6 +11,8 @@ import argparse
 import os
 import sys
 
+import psycopg
+
 from . import registry
 
 
@@ -29,8 +31,8 @@ def main(argv=None):
     pl.add_argument("keys", nargs="+", help=keys_help)
     pl.add_argument("--dsn", default=None)
     pl.add_argument("--skip-weights", action="store_true",
-                    help="weights already in DB; check them against the artifacts "
-                         "and refresh wasm/meta/vocab only")
+                    help="stop with an error if weights would have to be written; "
+                         "identical ones are never written again")
     pl.add_argument("--allow-stale-models", action="store_true",
                     help="load even if the database holds other models in an older "
                          "format; those stop working until you load them again")
@@ -49,37 +51,56 @@ def main(argv=None):
     pp.add_argument("--dsn", default=None)
 
     a = p.parse_args(argv)
+    try:
+        for k in getattr(a, "keys", ()):   # a typo in the last key should not cost an export
+            registry.model(k)
+        ok = _run(a)
+    except (registry.UserError, psycopg.Error, OSError) as e:
+        sys.exit(f"error: {registry.one_line(e)}")
+    sys.exit(0 if ok else 1)
 
+
+def _run(a):
+    """Run the command; False when verify or probe printed a FAIL."""
     if a.cmd == "export":
         from .export import export
-        for k in a.keys:
-            export(k)
+        try:
+            for k in a.keys:
+                export(k)
+        except ImportError as e:
+            raise registry.UserError(f"{e}; export needs more packages than the other commands: "
+                                     "pip install -e '.[export]'") from e
     elif a.cmd == "load":
         from .load import LoadError, load
         try:
             load(a.keys, dsn=a.dsn, skip_weights=a.skip_weights,
                  allow_stale_models=a.allow_stale_models)
         except LoadError as e:
-            sys.exit(f"load failed, the database was not changed: {e}")
+            raise registry.UserError(f"load failed, the database was not changed: {e}") from e
     elif a.cmd == "verify":
         from .verify import verify
-        ok = all([verify(k, dsn=a.dsn, refs_emb=a.refs_emb, thru_long=a.thru_long,
-                         thru_short=a.thru_short, flavor=a.flavor) for k in a.keys])
-        sys.exit(0 if ok else 1)
+        return all([verify(k, dsn=a.dsn, refs_emb=a.refs_emb, thru_long=a.thru_long,
+                           thru_short=a.thru_short, flavor=a.flavor) for k in a.keys])
     elif a.cmd == "probe":
-        import psycopg
-        sql = open(os.path.join(registry.repo_root(), "sql", "probe.sql"),
-                   encoding="utf-8").read()
-        conn = psycopg.connect(a.dsn or registry.default_dsn(), autocommit=True)
+        registry.load_registry()   # says what is wrong when the repository is missing
+        with open(os.path.join(registry.repo_root(), "sql", "probe.sql"), encoding="utf-8") as f:
+            sql = f.read()
+        # utf8: psycopg gives bytes, not text, when the encoding is SQL_ASCII
+        conn = psycopg.connect(a.dsn or registry.default_dsn(), autocommit=True, client_encoding="utf8")
         cur = conn.cursor()
         cur.execute(sql)  # multi-statement; walk every result set
+        ok = True
         while True:
             if cur.description:
                 for row in cur.fetchall():
-                    print("\n".join(str(c) for c in row))
+                    text = "\n".join(str(c) for c in row)
+                    print(text)
+                    ok &= not any(line.startswith("FAIL ") for line in text.splitlines())
             if not cur.nextset():
                 break
         conn.close()
+        return ok
+    return True
 
 
 if __name__ == "__main__":

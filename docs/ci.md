@@ -18,6 +18,8 @@ the test suite inside these databases:
 
 `.github/scripts/check_database.py` fails the run when the PostgreSQL version,
 the plv8 version or the kernel that `pgt_load` picks is not the one in this table.
+The parity tests run each model with that kernel and then with the baseline
+one, unless they are the same.
 
 `build-image` cancels a query in each new image before it moves the public tag.
 A pull request that changes `docker/` is tested with the images already

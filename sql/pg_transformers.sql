@@ -161,6 +161,8 @@ CREATE OR REPLACE FUNCTION pgt_load(mkey text, flavor text DEFAULT NULL) RETURNS
     loadInto("pgt_rest", restRanges);
     loadInto("pgt_word", [{ ptr: wordBase, len: wordBytes }]);
     ex.set_word_base(wordBase);
+    // only a matter of speed; kernels built before 0.5 do not have it
+    if (ex.set_wide_tile) ex.set_wide_tile(isArm ? 1 : 0);
     ex.prep();  // int8 kernels precompute weight row sums
 
     var parsed = plv8.find_function('pgt_parse_vocab(text)')(mkey);

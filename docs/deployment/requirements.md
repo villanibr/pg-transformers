@@ -22,8 +22,8 @@ PostgreSQL has these, it runs, whoever hosts it:
    has it; plv8 3.1.x bundles V8 9.7, which does not. On AWS that maps to
    PostgreSQL 18 (plv8 3.2.4) vs PostgreSQL 14-17 (plv8 3.1.10). What it
    buys depends on the CPU: on Arm (Graviton, Apple) the int8 variants are
-   about 2x faster with it and fp32 about 1.1x; on x86 only the fp32
-   models gain (about 20%, FMA). `pgt_load` never auto-picks relaxed for int8
+   2-3x as fast with it and fp32 about 1.4x; on x86 only the fp32
+   models gain (5-13%, FMA). `pgt_load` never auto-picks relaxed for int8
    models on x86: plv8's V8 (11.5) has no VNNI lowering for the relaxed
    int8 dot (it ties the baseline kernel at best), and its first-tier
    compiler miscompiles the instruction (crbug.com/1484978, fixed only in
@@ -65,7 +65,8 @@ Notes that apply everywhere:
   anyway.
 - bytea may arrive in JS as `Uint8Array` or `ArrayBuffer` depending on the
   plv8 build; the loader accepts both.
-- `load` replaces a model in one transaction, so an upgrade needs disk space
-  for the old and the new weights until it commits.
+- `load` replaces a model in one transaction. When the weights changed, that
+  needs disk space for the old and the new ones until it commits. Identical
+  weights stay in place and need no extra space.
 - Storage: weights are stored once in `pgt_word`/`pgt_rest` (TOAST-ed bytea
   chunks); size on disk is roughly the f32 weight bytes.

@@ -55,9 +55,9 @@ HuggingFace's and their embeddings must match PyTorch's. If either check
 fails it raises an error and the model cannot be used. The self-test covers
 only those texts; `verify` covers the whole corpus. Each model also has an
 int8 variant (weights compressed to 8-bit integers) that trades exact parity
-(worst cosine on the corpus 0.996; `load` and `verify` refuse a model below
+(worst cosine on the corpus 0.9959; `load` and `verify` refuse a model below
 0.995) for a 3x smaller memory footprint and the
-highest throughput of the set, up to 2x fp32; the benchmarks below have the
+highest throughput of the set, up to 1.6x fp32; the benchmarks below have the
 numbers.
 
 ## Models
@@ -94,9 +94,9 @@ its ranking quality.
 
 Each model also has a weight-only int8 variant (same key plus `-int8`,
 e.g. `serafim-335m-int8`): weights compressed to 8-bit integers, run by an
-integer-arithmetic kernel. The int8 variants are the smallest and the
-fastest of the set; the price is that parity is no longer exact (cosine
-0.996+ instead of 1.000000). Same tokenizer, same verify pipeline. The
+integer-arithmetic kernel. The int8 variants are the smallest and, except on
+Arm with PostgreSQL 14-17, the fastest of the set; the price is that parity is no longer exact (cosine
+0.9959 or more instead of 1.000000). Same tokenizer, same verify pipeline. The
 measured numbers are in the benchmarks below; the quantization design is
 in [docs/kernel-notes.md](docs/kernel-notes.md).
 
@@ -130,7 +130,7 @@ around. Four rules make it safe:
 - Pick the wasm variant by how sensitive your ranking is. The fp32
   kernels deviate from the PyTorch vectors by about 0.1 degree (cosine
   0.999999), less than typical GPU fp16 noise; mix them freely. The int8
-  kernels add up to a few degrees of noise per vector (cosine 0.996+),
+  kernels add up to a few degrees of noise per vector (cosine 0.9959 or more),
   which most retrieval workloads never notice, but if results hinge on
   fine distinctions or on fixed similarity thresholds, compare top-k
   overlap against the fp32 model on your own data first.
@@ -140,9 +140,9 @@ this repository contains no model weights.
 
 ## Benchmarks
 
-Short version: the small models embed a search query in 5-20 ms and the
-large ones in under a quarter of a second on any modern core, and the int8
-variants are the fastest option everywhere. The tables quantify that so
+Short version: on a server core the small models embed a search query in
+8-40 ms and the large ones in 0.15-0.55 seconds, and the int8 variants are the
+fastest option on PostgreSQL 18 and on x86. The tables quantify that so
 you can pick a model and a hardware target; the analysis after them is for
 readers who want to know why.
 
@@ -164,57 +164,63 @@ the baseline SIMD kernels. `pgt_load` picks per session: relaxed when the
 V8 supports it, except for int8 models on x86, which run the baseline
 kernel everywhere (see below). The load message says which one you got.
 
-On a laptop (Apple M5 Max performance core, plv8 3.2.4, v0.3.3 kernels):
+On a laptop (Apple M5 Max performance core, plv8 3.2.4). The speeds are from the
+v0.3.3 kernels and not yet measured again: 0.5.0 is faster, on Arm most of all
+for fp32. Cosine (the worse of the two flavors) and RAM are from 0.5.0:
 
 | Key | Cosine (worst) | RAM | relaxed: tok/s | query | baseline: tok/s | query |
 |---|---|---|---|---|---|---|
-| `all-minilm` | 0.999999 | 0.24GB | 2778 | 7.1 ms | 2302 | 8.6 ms |
-| `all-minilm-int8` | 0.9964 | 0.11GB | 4982 | 3.6 ms | 2017 | 9.6 ms |
-| `serafim-100m` | 0.999999 | 0.60GB | 330 | 52 ms | 284 | 61 ms |
-| `serafim-100m-int8` | 0.9989 | 0.29GB | 645 | 21 ms | 258 | 66 ms |
-| `multilingual-minilm` | 0.999999 | 0.72GB | 1478 | 12.7 ms | 1233 | 14.9 ms |
-| `multilingual-minilm-int8` | 0.9991 | 0.37GB | 2869 | 6.2 ms | 1061 | 16.7 ms |
-| `multilingual-e5-small` | 0.999999 | 0.74GB | 1044 | 13.6 ms | 962 | 15.0 ms |
-| `multilingual-e5-small-int8` | 0.9995 | 0.38GB | 1702 | 6.3 ms | 843 | 16.7 ms |
-| `serafim-335m` | 0.999999 | 1.5GB | 93 | 190 ms | 77 | 233 ms |
-| `serafim-335m-int8` | 0.9992 | 0.56GB | 190 | 73 ms | 71 | 232 ms |
-| `bge-m3` | 0.999999 | 2.4GB | 94 | 181 ms | 81 | 210 ms |
-| `bge-m3-int8` | 0.9965 | 0.79GB | 179 | 75 ms | 72 | 218 ms |
+| `all-minilm` | 1.000000 | 0.25GB | 2778 | 7.1 ms | 2302 | 8.6 ms |
+| `all-minilm-int8` | 0.9964 | 0.14GB | 4982 | 3.6 ms | 2017 | 9.6 ms |
+| `serafim-100m` | 1.000000 | 0.63GB | 330 | 52 ms | 284 | 61 ms |
+| `serafim-100m-int8` | 0.9989 | 0.32GB | 645 | 21 ms | 258 | 66 ms |
+| `multilingual-minilm` | 1.000000 | 0.70GB | 1478 | 12.7 ms | 1233 | 14.9 ms |
+| `multilingual-minilm-int8` | 0.9993 | 0.38GB | 2869 | 6.2 ms | 1061 | 16.7 ms |
+| `multilingual-e5-small` | 1.000000 | 0.75GB | 1044 | 13.6 ms | 962 | 15.0 ms |
+| `multilingual-e5-small-int8` | 0.9993 | 0.38GB | 1702 | 6.3 ms | 843 | 16.7 ms |
+| `serafim-335m` | 1.000000 | 1.5GB | 93 | 190 ms | 77 | 233 ms |
+| `serafim-335m-int8` | 0.9992 | 0.57GB | 190 | 73 ms | 71 | 232 ms |
+| `bge-m3` | 1.000000 | 2.5GB | 94 | 181 ms | 81 | 210 ms |
+| `bge-m3-int8` | 0.9959 | 0.85GB | 179 | 75 ms | 72 | 218 ms |
 
-On server cores (EC2, PostgreSQL + plv8 in Docker, single session, v0.3.3
-kernels; cells are tokens/s and ms per query). "PG 18" is plv8 3.2.4 with
+On server cores (EC2, PostgreSQL + plv8 in Docker, single session, v0.5.0
+kernels; cells are tokens/s and ms per query). "PG 18" is plv8 3.2.5 with
 the flavor `pgt_load` auto-picks; "PG 14-17" is a real plv8 3.1.10 (V8 9.7):
 
 | Key | Graviton4 PG 18 | Graviton4 PG 14-17 | Xeon SPR PG 18 | Xeon SPR PG 14-17 |
 |---|---|---|---|---|
-| `all-minilm` | 1308 · 17 ms | 1126 · 19 ms | 1192 · 18 ms | 988 · 21 ms |
-| `all-minilm-int8` | 2112 · 8 ms | 875 · 23 ms | 1377 · 13 ms | 1357 · 13 ms |
-| `serafim-100m` | 159 · 134 ms | 138 · 152 ms | 150 · 152 ms | 127 · 167 ms |
-| `serafim-100m-int8` | 314 · 48 ms | 117 · 152 ms | 196 · 82 ms | 194 · 83 ms |
-| `multilingual-minilm` | 711 · 29 ms | 601 · 33 ms | 634 · 33 ms | 531 · 37 ms |
-| `multilingual-minilm-int8` | 1263 · 14 ms | 473 · 40 ms | 761 · 23 ms | 748 · 23 ms |
-| `multilingual-e5-small` | 549 · 29 ms | 467 · 33 ms | 490 · 33 ms | 416 · 38 ms |
-| `multilingual-e5-small-int8` | 795 · 14 ms | 377 · 40 ms | 541 · 23 ms | 526 · 23 ms |
-| `serafim-335m` | 42 · 480 ms | 36 · 539 ms | 40 · 528 ms | 34 · 583 ms |
-| `serafim-335m-int8` | 96 · 170 ms | 35 · 525 ms | 55 · 293 ms | 55 · 294 ms |
-| `bge-m3` | 43 · 448 ms | 38 · 502 ms | 41 · 506 ms | 34 · 555 ms |
-| `bge-m3-int8` | 97 · 164 ms | 35 · 496 ms | 56 · 274 ms | 56 · 274 ms |
+| `all-minilm` | 1737 · 12 ms | 1245 · 18 ms | 1363 · 17 ms | 1299 · 17 ms |
+| `all-minilm-int8` | 2353 · 8 ms | 895 · 23 ms | 1559 · 12 ms | 1565 · 12 ms |
+| `serafim-100m` | 231 · 84 ms | 160 · 116 ms | 177 · 128 ms | 166 · 130 ms |
+| `serafim-100m-int8` | 360 · 44 ms | 118 · 151 ms | 218 · 79 ms | 214 · 82 ms |
+| `multilingual-minilm` | 957 · 22 ms | 672 · 32 ms | 746 · 30 ms | 682 · 32 ms |
+| `multilingual-minilm-int8` | 1350 · 13 ms | 480 · 39 ms | 857 · 21 ms | 857 · 22 ms |
+| `multilingual-e5-small` | 738 · 22 ms | 528 · 32 ms | 614 · 31 ms | 566 · 32 ms |
+| `multilingual-e5-small-int8` | 940 · 13 ms | 400 · 39 ms | 661 · 21 ms | 675 · 22 ms |
+| `serafim-335m` | 68 · 286 ms | 47 · 401 ms | 51 · 424 ms | 46 · 446 ms |
+| `serafim-335m-int8` | 112 · 154 ms | 36 · 527 ms | 64 · 267 ms | 63 · 280 ms |
+| `bge-m3` | 68 · 270 ms | 47 · 377 ms | 50 · 402 ms | 46 · 427 ms |
+| `bge-m3-int8` | 112 · 145 ms | 35 · 491 ms | 63 · 255 ms | 62 · 262 ms |
 
 (Graviton4 = c8g.2xlarge, Neoverse V2; Xeon SPR = c7i.2xlarge, Sapphire
 Rapids Platinum 8488C.)
 
-What the two tables say: on same-flavor kernels a server core runs
-2.0-2.4x slower than an M5 Max core, except the baseline int8 kernels on
-Sapphire Rapids, which come in at 1.3-1.5x (their `i32x4.dot_i16x8_s` inner
-loop lowers to pmaddwd, which x86 does relatively better than NEON; the
-same kernels run 1.5x faster on SPR than on Graviton). The int8 variants
-are the fastest option everywhere. On Arm, relaxed SIMD is where the int8
-speed lives (one SDOT per 16 columns; 2.4-2.8x the baseline kernel), so
-PostgreSQL 18 is a real upgrade on Graviton. On x86 the int8 models run
-the baseline kernel on every PostgreSQL version, so PG 14-17 give up
-almost nothing there; PG 18 buys x86 only the fp32 FMA gain (~20%). plv8
-3.1.10's older V8 costs 1-2% versus the same baseline kernel on plv8
-3.2.4 (the x86 int8 columns).
+What the server table says:
+
+- PostgreSQL 18 is a real upgrade on Arm. Relaxed SIMD runs the int8 models
+  2.4-3.2x as fast as the baseline kernel (one SDOT per 16 columns) and the
+  fp32 models about 1.4x (FMA).
+- On x86 it matters little: fp32 gains 5-13%, and the int8 models run the
+  baseline kernel on every PostgreSQL version.
+- The int8 variants are the fastest option, with one exception: on Arm with
+  PostgreSQL 14-17 the fp32 models are faster. Baseline int8 suits x86 better
+  (its `i32x4.dot_i16x8_s` inner loop lowers to pmaddwd) and runs 1.7-1.8x
+  faster on Sapphire Rapids than on Graviton4.
+
+One server start on the Xeon with plv8 3.1.10 took about 3x as long for the
+queries of `serafim-335m-int8` and `bge-m3-int8` (documents were normal). It
+did not happen again in later starts, and we do not know the cause. The table
+has the times of the repeated run.
 
 Why int8 ignores relaxed SIMD on x86, in one line: plv8's V8 lowers the
 relaxed int8 dot product poorly on x86 and its first-tier compiler
@@ -233,17 +239,20 @@ thread). serafim-100m shown; tokens/s:
 
 | Runtime (single core) | Graviton4 fp32 | Graviton4 int8 | Xeon SPR fp32 | Xeon SPR int8 |
 |---|---|---|---|---|
-| in-database (plv8 3.2.4) | 159 | 314 | 150 | 196 |
-| same wasm, Node 22 | 196 | 329 | 189 | 203 |
-| native, PyTorch fp32 | 893 | - | 728 | - |
-| native, ONNX Runtime int8 | - | 944 | - | 2239 |
+| in-database (plv8 3.2.5) | 231 | 360 | 177 | 218 |
+| same wasm, Node 22 | 260 | 376 | 226 | 233 |
+| native, PyTorch fp32 | 893 | - | 772 | - |
+| native, ONNX Runtime int8 | - | 965 | - | 2244 |
+
+(PyTorch on Graviton4 is the figure from 0.3.3. The CPU-only build installed
+this time reached 363 there.)
 
 Two conclusions. The database layer is nearly free on the int8 kernels:
-plv8 runs them within 5% of Node. The fp32 kernels run about 20% slower
-under plv8 than Node, which is V8 codegen on the FMA-heavy relaxed path
+plv8 runs them within 7% of Node. The fp32 kernels run 11% (Arm) to 22% (x86)
+slower under plv8 than Node, which is V8 codegen on the FMA-heavy relaxed path
 (11.5 vs 12.4), not PostgreSQL overhead. The real cost is wasm itself:
-128-bit SIMD and no native int8 GEMM put it at 4-5x slower than native
-fp32, and 3x (Arm) to 11x (SPR, where VNNI applies) slower than native
+128-bit SIMD and no native int8 GEMM put it at about 4x slower than native
+fp32, and 3x (Arm) to 10x (SPR, where VNNI applies) slower than native
 int8. That is the price of the convenience
 this project exists for: running on a managed database with no native
 extensions and no infrastructure beside it. In practice it matters less
@@ -390,14 +399,31 @@ then come back empty.
 
 ## Upgrading
 
-From 0.4.0: `git pull`, `pip install -e .`, then `pg-transformers load` with
-every installed model. That replaces the SQL functions and stores the new,
-stricter limit for fp32 models. 0.4.1 fixes the HuggingFace revision of each
-model, so `load` may ask you to export a model again. Stored embeddings stay
-valid unless `load` prints a warning that the weights or the tokenizer
-changed. In that case, first reconnect the sessions that use the model, because
-an open session keeps its old copy, and then recompute the embeddings.
-`pgt_embed` now returns NULL for a NULL text; it raised an error before.
+From 0.4, with `all-minilm` and `bge-m3` as the installed models:
+
+```sh
+git pull
+pip install -e .
+kernel/build.sh all-minilm bge-m3         # 0.5 has faster kernels
+pg-transformers load all-minilm bge-m3    # every installed model, in one command
+```
+
+Then reconnect the sessions that use the models, because an open session keeps
+the old kernel. The weights did not change, so `load` leaves them where they
+are, and you need no new export. Two exceptions, which `load` tells you about:
+
+- Models exported by 0.4.0 may come from another HuggingFace revision than the
+  one that `models.toml` fixes since 0.4.1. `load` then asks you to export the
+  model again.
+- If `load` prints a warning that the weights or the tokenizer changed,
+  recompute the embeddings after you reconnect the sessions.
+
+Otherwise stored embeddings stay valid. The fp32 models return the same
+embeddings up to float rounding (cosine 1.000000 with the old ones, but not
+equal with `=`). The int8 models round a little differently: on the 86
+reference texts, the new vector of a text has a cosine of at least 0.9977 with
+the old one (0.999 without `bge-m3-int8`). That is less than what int8 already
+differs from the original model, so you can search old vectors with new queries.
 
 ### From 0.3 or older
 

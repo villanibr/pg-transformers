@@ -798,13 +798,58 @@ def test_skip_weights_compares_stored_weights(db):
     load(KEY, dsn=db, skip_weights=True)
 
 
-def test_skip_weights_accepts_other_chunk_sizes(db, monkeypatch):
-    monkeypatch.setattr(loader, "CHUNK", 5_000_011)
-    load(KEY, dsn=db, skip_weights=True)
+def test_identical_weights_are_not_written_again(db, art, capsys):
+    def rows(table):
+        with session(db) as c:
+            return c.execute(f"select idx, ctid::text, xmin::text from {table} order by idx").fetchall()
+    rest, word = rows("pgt_rest"), rows("pgt_word")
     load(KEY, dsn=db)
-    monkeypatch.undo()
-    load(KEY, dsn=db, skip_weights=True)
+    assert (rows("pgt_rest"), rows("pgt_word")) == (rest, word)
+    assert capsys.readouterr().out.count("keeping them") == 2
+    # one table changed: only that one is written
+    _damage_file(art, "word.bin", 5_000_000)
+    sign_artifacts(art)
+    load(KEY, dsn=db)
+    assert rows("pgt_rest") == rest and rows("pgt_word") != word
+    # a chunk is missing: all of them come back
     with session(db) as c:
+        c.execute("delete from pgt_rest where idx = 0")
+    load(KEY, dsn=db)
+    with session(db) as c:
+        assert_good(c)
+
+
+def test_weights_that_postgresql_cannot_read_are_replaced(db, monkeypatch, capsys):
+    """As with a damaged disk page: the statement that reads them fails."""
+    stored_sums, calls = loader._stored_sums, []
+
+    def fail_first(cur, m, table):
+        calls.append(table)
+        if calls.count(table) == 1:
+            cur.execute("do $$ begin raise exception 'unexpected chunk number' using errcode = 'XX001'; end $$")
+        return stored_sums(cur, m, table)
+    monkeypatch.setattr(loader, "_stored_sums", fail_first)
+    with pytest.raises(LoadError, match="load without --skip-weights"):
+        load(KEY, dsn=db, skip_weights=True)
+    calls.clear()
+    load(KEY, dsn=db)
+    out = capsys.readouterr().out
+    assert "cannot be read (unexpected chunk number)" in out and out.count(" chunks") == 2
+    with session(db) as c:
+        assert_good(c)
+
+
+def test_stored_weights_may_have_other_chunk_sizes(empty_db, monkeypatch):
+    monkeypatch.setattr(loader, "CHUNK", 5_000_011)
+    load(KEY, dsn=empty_db)
+    monkeypatch.undo()
+    with session(empty_db) as c:
+        chunks = one(c, "select count(*) from pgt_word")
+    assert chunks > 1
+    load(KEY, dsn=empty_db, skip_weights=True)
+    load(KEY, dsn=empty_db)
+    with session(empty_db) as c:
+        assert one(c, "select count(*) from pgt_word") == chunks   # not written again
         assert_good(c)
 
 
@@ -848,27 +893,27 @@ def test_bad_artifacts_stop_before_the_database(art, break_it, message):
         load(KEY, dsn="host=127.0.0.1 port=1 connect_timeout=1")  # never reached
 
 
-def test_file_changed_during_the_load(db, art, monkeypatch):
+def test_file_changed_during_the_load(empty_db, art, monkeypatch):
     """For example by an export that runs at the same time."""
     store = loader._store
 
     def change_then_store(*args):
         _damage_file(art, "word.bin", 5_000_000)
-        store(*args)
+        return store(*args)
     monkeypatch.setattr(loader, "_store", change_then_store)
     with pytest.raises(LoadError, match="pgt_word differ from the artifacts"):
-        load(KEY, dsn=db)
+        load(KEY, dsn=empty_db)
 
 
-def test_file_emptied_during_the_load(db, art, monkeypatch):
+def test_file_emptied_during_the_load(empty_db, art, monkeypatch):
     store = loader._store
 
     def empty_then_store(*args):
         os.truncate(art / f"{KEY}_word.bin", 0)
-        store(*args)
+        return store(*args)
     monkeypatch.setattr(loader, "_store", empty_then_store)
     with pytest.raises(LoadError, match="pgt_word differ from the artifacts"):
-        load(KEY, dsn=db)
+        load(KEY, dsn=empty_db)
 
 
 def test_one_bad_model_stops_the_whole_command(empty_db, art):
