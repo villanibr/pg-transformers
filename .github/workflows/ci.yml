@@ -1,5 +1,6 @@
 # Runs on every push with pinned versions (rust-toolchain.toml and
-# .github/constraints.txt). weekly.yml calls it with the newest ones.
+# .github/constraints.txt). weekly.yml calls it with the newest ones, and
+# build-image.yml with images that are not public yet.
 name: ci
 on:
   push:
@@ -20,6 +21,10 @@ on:
         description: Compare the tokenizers with HuggingFace on every code point
         type: boolean
         default: false
+      image-suffix:
+        description: Added to the image tags; empty tests the public images
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -104,7 +109,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        include:   # every image that build-image.yml publishes, on both CPUs
           - { pg: 17, plv8: 3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
           - { pg: 18, plv8: 3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
           - { pg: 19, plv8: 3.2.5, arch: x86, runner: ubuntu-latest, fp32: relaxed, int8: baseline }
@@ -112,11 +117,13 @@ jobs:
           # only Arm runs the relaxed SIMD kernel for the int8 models, and only
           # Arm crashes when the PostgreSQL 19 image lacks its plv8 patch
           - { pg: 17, plv8: 3.2.5, arch: arm, runner: ubuntu-24.04-arm, fp32: relaxed, int8: relaxed }
+          - { pg: 18, plv8: 3.2.5, arch: arm, runner: ubuntu-24.04-arm, fp32: relaxed, int8: relaxed }
           - { pg: 19, plv8: 3.2.5, arch: arm, runner: ubuntu-24.04-arm, fp32: relaxed, int8: relaxed }
+          - { pg: 16, plv8: 3.1.10, arch: arm, runner: ubuntu-24.04-arm, fp32: baseline, int8: baseline }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     env:
-      PGT_PLV8_TAG: ${{ matrix.pg }}-${{ matrix.plv8 }}
+      PGT_PLV8_TAG: ${{ matrix.pg }}-${{ matrix.plv8 }}${{ inputs.image-suffix }}
     steps:
       - uses: actions/checkout@v7
       - name: start PostgreSQL + plv8
@@ -144,7 +151,7 @@ jobs:
           read -ra models <<< "$MODELS"
           pg-transformers load "${models[@]}"
           pg-transformers probe
-      - name: plv8 version and kernel flavors are the expected ones
+      - name: plv8 version and kernel flavors are the expected ones, and pgvector is there
         run: |
           read -ra models <<< "$MODELS"
           python .github/scripts/check_database.py --pg ${{ matrix.pg }} --plv8 ${{ matrix.plv8 }} \

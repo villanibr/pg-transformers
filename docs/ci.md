@@ -14,16 +14,23 @@ the test suite inside these databases:
 | 3.2.5 (V8 11.5) | 19 | x86 | relaxed SIMD | baseline |
 | 3.1.10 (V8 9.7) | 16 | x86 | baseline | baseline |
 | 3.2.5 (V8 11.5) | 17 | Arm | relaxed SIMD | relaxed SIMD |
+| 3.2.5 (V8 11.5) | 18 | Arm | relaxed SIMD | relaxed SIMD |
 | 3.2.5 (V8 11.5) | 19 | Arm | relaxed SIMD | relaxed SIMD |
+| 3.1.10 (V8 9.7) | 16 | Arm | baseline | baseline |
 
 `.github/scripts/check_database.py` fails the run when the PostgreSQL version,
 the plv8 version or the kernel that `pgt_load` picks is not the one in this table.
 The parity tests run each model with that kernel and then with the baseline
 one, unless they are the same.
 
-`build-image` cancels a query in each new image before it moves the public tag.
-A pull request that changes `docker/` is tested with the images already
-published: run `build-image` on its branch first.
+It also fails when the database has no pgvector, which the test of the README's
+SQL (`tests/test_readme.py`) needs.
+
+`build-image` runs only on demand. It builds the images under temporary tags,
+runs all of the above on them, and moves the public tags only if everything
+passed. A push or a pull request is tested with the public images, so after a
+change to `docker/`, run it on the branch before you merge:
+`gh workflow run build-image.yml --ref <branch>`.
 
 The four models are `all-minilm` (uncased WordPiece, fp32), `all-minilm-int8`,
 `serafim-100m-int8` (cased WordPiece) and `multilingual-minilm-int8`
@@ -33,8 +40,20 @@ models; run `pytest tests/` locally after exporting and loading them.
 
 The database images are public:
 `ghcr.io/villanibr/postgres-plv8`, with the tags `17-3.2.5`, `18-3.2.5`,
-`19-3.2.5` and `16-3.1.10`. The `build-image` workflow builds the first three
-from `docker/Dockerfile`. The last can only be copied, because plv8 3.1.10 no longer builds.
+`19-3.2.5` and `16-3.1.10`, all built by the `build-image` workflow from
+`docker/Dockerfile`. They contain plv8 and pgvector. plv8 3.1.10 no longer
+builds, so the last one starts from an image that already has it, kept as
+`16-3.1.10-base`. Never delete that tag. Its PostgreSQL stays at 16.14, without
+later security fixes: use it for tests, not for a server.
+
+To go back to an earlier image, point the public tag at an earlier run. Each
+run keeps its images as `<tag>-<run id>`, and the last images without pgvector
+are `17-3.2.5-0.5.0`, `18-3.2.5-0.5.0`, `19-3.2.5-0.5.0` and `16-3.1.10-base`:
+
+```sh
+docker buildx imagetools create -t ghcr.io/villanibr/postgres-plv8:17-3.2.5 \
+  ghcr.io/villanibr/postgres-plv8:17-3.2.5-<run id>
+```
 
 ## Every week
 
@@ -61,5 +80,7 @@ gh workflow run weekly.yml      # optional: run it now
 - Rust: change `channel` in `rust-toolchain.toml`, then run `cargo update` in
   `kernel/`.
 - Python: run the command at the top of `.github/constraints.txt`.
-- plv8: change `docker/Dockerfile` and the tag in `build-image.yml`, run that
-  workflow, then change the tag in `docker/compose.yml` and in `ci.yml`.
+- plv8: change `docker/Dockerfile`, the versions in `build-image.yml` and the
+  tag in `docker/compose.yml` and `ci.yml`, then run `build-image` on the branch.
+- pgvector: change `PGVECTOR_VERSION` in `docker/Dockerfile` and the version in
+  the README, then run `build-image` on the branch.

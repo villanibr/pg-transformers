@@ -1,9 +1,10 @@
 """Check that CI tests the database and the kernels it thinks it tests.
 
 The suite passes on any plv8 and with either kernel flavor, so a wrong image
-tag or a missing relaxed kernel would go unnoticed. This fails when the
-PostgreSQL or plv8 version is not the expected one, or when pgt_load picks
-another flavor than the one this plv8 and CPU should get.
+tag or a missing relaxed kernel would go unnoticed, and so would a missing
+pgvector, because the README test then skips itself. This fails when the
+PostgreSQL or plv8 version is not the expected one, when there is no pgvector,
+or when pgt_load picks another flavor than the one this plv8 and CPU should get.
 
   python .github/scripts/check_database.py --pg 17 --plv8 3.2.5 --fp32 relaxed --int8 relaxed KEY...
 """
@@ -33,6 +34,10 @@ def main():
         major = str(conn.info.server_version // 10000)
         print(f"PostgreSQL {major}, expected {a.pg}")
         failed |= major != a.pg
+        vector = conn.execute("""select max(default_version) from pg_available_extensions
+                                 where name = 'vector'""").fetchone()[0]
+        print(f"pgvector {vector}")
+        failed |= vector is None
         for key in a.keys:
             want = a.int8 if registry.model(key).get("quant") == "int8" else a.fp32
             loaded = conn.execute("select pgt_load(%s)", (key,)).fetchone()[0]

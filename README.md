@@ -280,7 +280,7 @@ binaries. That is why a database project needs a local toolchain:
   rustup downloads it with the wasm target on the first build
 - A PostgreSQL with plv8 3.1+. No server nearby? `docker compose -f
   docker/compose.yml up -d --wait` downloads and starts one (PostgreSQL 17,
-  plv8 3.2.5) on localhost:5432.
+  plv8 3.2.5, pgvector 1.0.0) on localhost:5432.
 
 ## Quickstart
 
@@ -319,15 +319,12 @@ so sessions live long.
 ## Search over your own table
 
 This needs [pgvector](https://github.com/pgvector/pgvector). The Docker
-database from above does not include it; install it there with:
+database from above has it. If yours is older than release 0.6.0, see
+[Upgrading](#upgrading).
 
-```sh
-docker compose -f docker/compose.yml exec db \
-  sh -c 'apt-get update && apt-get install -y postgresql-17-pgvector'
-```
-
-Take a table `contracts (id, body)`. A trigger keeps the embedding of every
-new or changed text current. Each of those writes waits for the model.
+Take a table `contracts (id, body)` whose primary key is `id`. A trigger keeps
+the embedding of every new or changed text current. Each of those writes waits
+for the model.
 
 ```sql
 create extension if not exists vector;
@@ -512,17 +509,37 @@ select * from best order by distance limit 5;
 
 ## Upgrading
 
-From 0.4, with `all-minilm` and `bge-m3` as the installed models:
+From 0.5, with `all-minilm` and `bge-m3` as the installed models:
 
 ```sh
 git pull
 pip install -e .
-kernel/build.sh all-minilm bge-m3         # 0.5 has faster kernels
 pg-transformers load all-minilm bge-m3    # every installed model, in one command
 ```
 
-Then reconnect the sessions that use the models, because an open session keeps
-the old kernel. The weights did not change, so `load` leaves them where they
+This adds `pgt_chunks`. The models did not change: stored embeddings stay
+exactly as valid as they were. `load` needs the files in `artifacts/`; if you
+deleted them, run the build and the export from the [Quickstart](#quickstart)
+first.
+
+The Docker images include pgvector since 0.6.0. To move the database from the
+repository to the new image, make a backup and run this while the old container
+still exists. Do not run `docker compose down` first: the new container would
+start empty.
+
+```sh
+docker compose -f docker/compose.yml up -d --pull always --wait
+```
+
+If you had installed pgvector in the old container, also run
+`alter extension vector update;` in each database that uses it, and read the
+[notes on pgvector 1.0](https://github.com/pgvector/pgvector#upgrade-notes).
+
+### From 0.4
+
+As above, but build the kernels before `load`, because 0.5 made them faster:
+`kernel/build.sh all-minilm bge-m3`. Afterwards reconnect the sessions that use
+the models, because an open session keeps the old kernel. The weights did not change, so `load` leaves them where they
 are, and you need no new export. Two exceptions, which `load` tells you about:
 
 - Models exported by 0.4.0 may come from another HuggingFace revision than the

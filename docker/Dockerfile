@@ -1,7 +1,12 @@
-# PostgreSQL + plv8 built from source. Pick the major version with
+# PostgreSQL + plv8 built from source + pgvector. Pick the major version with
 # --build-arg PG=18. PostgreSQL 19 needs plv8 3.2.5 or later.
 ARG PG=17
-FROM postgres:${PG}-bookworm
+ARG PGVECTOR_VERSION=1.0.0
+# The image that pgvector is added to: the stage below, or an image that already
+# has plv8, and then nothing is compiled. build-image.yml does that for 16.
+ARG BASE=plv8
+
+FROM postgres:${PG}-bookworm AS plv8
 
 ARG PLV8_VERSION=v3.2.5
 
@@ -20,3 +25,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /tmp/plv8 /tmp/plv8-pg19-signals.patch \
     && apt-get purge -y build-essential git cmake ninja-build && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
+
+FROM pgvector/pgvector:${PGVECTOR_VERSION}-pg${PG}-bookworm AS pgvector
+
+FROM ${BASE}
+
+ARG LIB=/usr/lib/postgresql/${PG_MAJOR}/lib
+ARG EXTENSION=/usr/share/postgresql/${PG_MAJOR}/extension
+COPY --from=pgvector ${LIB}/vector.so ${LIB}/
+COPY --from=pgvector ${LIB}/bitcode/vector.index.bc ${LIB}/bitcode/
+COPY --from=pgvector ${LIB}/bitcode/vector ${LIB}/bitcode/vector
+COPY --from=pgvector ${EXTENSION}/vector* ${EXTENSION}/
+COPY --from=pgvector /usr/share/doc/pgvector /usr/share/doc/pgvector

@@ -407,7 +407,7 @@ def test_bad_ids(db):
 
 def test_search_can_use_an_index(db):
     """The planner never uses an index with a VOLATILE function. Built-in points
-    stand in for pgvector, which the test image does not have."""
+    stand in for pgvector, so that this also runs on a server without it."""
     with session(db) as c:
         c.execute("create table docs as select point(i, i) as p from generate_series(1, 1000) i")
         c.execute("create index on docs using gist (p)")

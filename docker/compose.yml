@@ -1,9 +1,9 @@
-# Local PostgreSQL + plv8 for development and CI. Pulls the prebuilt
+# Local PostgreSQL + plv8 + pgvector for development and CI. Pulls the prebuilt
 # multi-arch image from GHCR. To compile plv8 from source instead (the
 # Dockerfile is the recipe the image is built from), add the build override:
 #   docker compose -f docker/compose.yml -f docker/compose.build.yml up -d --build
 # PGT_PLV8_TAG picks another published image: 16-3.1.10 has the V8 9.7 of AWS
-# PostgreSQL 14-17 (pull only, it can no longer be built from source).
+# PostgreSQL 14-17 (pull only, its plv8 can no longer be built from source).
 services:
   db:
     image: ghcr.io/villanibr/postgres-plv8:${PGT_PLV8_TAG:-17-3.2.5}

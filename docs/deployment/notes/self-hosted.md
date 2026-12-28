@@ -4,14 +4,15 @@ Verified with all six models on PostgreSQL 17 + plv8 3.2.4 (arm64 and
 x86_64 containers).
 
 - `docker compose -f docker/compose.yml up -d --wait` starts PostgreSQL 17 + plv8
-  3.2.5 on port 5432, pulling the prebuilt multi-arch image from
+  3.2.5 + pgvector 1.0.0 on port 5432, pulling the prebuilt multi-arch image from
   `ghcr.io/villanibr/postgres-plv8` (amd64 + arm64). To compile
   plv8 from source instead, add the override: `docker compose -f
   docker/compose.yml -f docker/compose.build.yml up -d --build`. The
   `16-3.1.10` tag of the same image reproduces the plv8 3.1.x (V8 9.7)
   environment of AWS RDS/Aurora on PostgreSQL 14-17; start it with
   `PGT_PLV8_TAG=16-3.1.10 docker compose -f docker/compose.yml up -d --wait`.
-  That tag can only be pulled: plv8 3.1.10 no longer builds from source,
+  That tag is for tests, because its PostgreSQL stays at 16.14. It can only be
+  pulled: plv8 3.1.10 no longer builds from source,
   because V8 removed the tag it checks out.
 - For an existing server, install plv8 3.1+ from your distro packages or from
   source (https://github.com/plv8/plv8), then run `sql/probe.sql`.
