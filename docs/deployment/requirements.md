@@ -23,7 +23,7 @@ PostgreSQL has these, it runs, whoever hosts it:
    PostgreSQL 18 (plv8 3.2.4) vs PostgreSQL 14-17 (plv8 3.1.10). What it
    buys depends on the CPU: on Arm (Graviton, Apple) the int8 variants are
    about 2x faster with it and fp32 about 1.1x; on x86 only the fp32
-   models gain (~10%, FMA). `pgt_load` never auto-picks relaxed for int8
+   models gain (about 20%, FMA). `pgt_load` never auto-picks relaxed for int8
    models on x86: plv8's V8 (11.5) has no VNNI lowering for the relaxed
    int8 dot (it ties the baseline kernel at best), and its first-tier
    compiler miscompiles the instruction (crbug.com/1484978, fixed only in
@@ -46,8 +46,11 @@ PostgreSQL has these, it runs, whoever hosts it:
    do not use both in one session.
 
 Run `sql/probe.sql` (or `pg-transformers probe --dsn ...`) to check all of
-this in one shot. It prints PASS/FAIL per capability plus how much wasm
-memory is actually allocatable.
+this in one shot, except the memory. It prints PASS/FAIL per capability, and
+how much address space a model can reserve. That is not free RAM: a server with
+1 GB can also reserve 2.5 GB, and it kills the session, which restarts
+PostgreSQL for everybody, once a model fills more than there is. Compare the
+server's free memory with the list above.
 
 Notes that apply everywhere:
 

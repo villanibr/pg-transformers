@@ -114,8 +114,8 @@ Recompute **all** stored embeddings of a model if any of these is true:
   3.2 or later, or a later release did because you called `pgt_load` with the
   flavor `relaxed`. V8 compiled that kernel wrongly there, and the first calls
   of each session could return wrong embeddings;
-- the weights changed. `export` downloads the current version of the model
-  from HuggingFace. If `load --skip-weights` succeeds, the weights are still the
+- the weights changed. Before 0.4.1, `export` downloaded whatever version of the
+  model HuggingFace had that day; now `models.toml` fixes it. If `load --skip-weights` succeeds, the weights are still the
   ones you had.
 
 If none of them is true, only the texts whose token ids changed need it.

@@ -123,7 +123,7 @@ def refs():
 def assert_good(conn, ref=None):
     ref = ref or refs()[0]
     cos, norm = cosine_and_norm(one(conn, "select pgt_embed(%s,%s)", KEY, ref["text"]), ref["emb"])
-    assert cos >= float(registry.model(KEY).get("min_cosine", 0.999)) and abs(norm - 1) < 1e-3
+    assert cos >= float(registry.model(KEY)["min_cosine"]) and abs(norm - 1) < 1e-3
 
 
 def cached_keys(conn):
@@ -397,11 +397,51 @@ def test_bad_ids(db):
             with pytest.raises(psycopg.Error, match=message):
                 c.execute("select pgt_embed_ids(%s, %s::int[])", (KEY, ids))
         with pytest.raises(psycopg.Error, match="text is NULL"):
-            c.execute("select pgt_embed(%s, null)", (KEY,))
+            c.execute("select pgt_tokenize(%s, null)", (KEY,))
+        assert one(c, "select pgt_embed(%s, null)", KEY) is None
         # the limits themselves are fine, and errors do not spoil the session
         c.execute("select pgt_embed_ids(%s, %s::int[])", (KEY, [0, meta["V"] - 1]))
         c.execute("select pgt_embed_ids(%s, %s::int[])", (KEY, [good[1]] * meta["maxn"]))
         assert_good(c)
+
+
+def test_search_can_use_an_index(db):
+    """The planner never uses an index with a VOLATILE function. Built-in points
+    stand in for pgvector, which the test image does not have."""
+    with session(db) as c:
+        c.execute("create table docs as select point(i, i) as p from generate_series(1, 1000) i")
+        c.execute("create index on docs using gist (p)")
+        c.execute("set enable_seqscan = off")
+        embedding = f"pgt_embed('{KEY}', 'early termination')"
+        for query in (f"(select point(e[1], e[2]) from {embedding} e)",
+                      f"point(({embedding})[1], ({embedding})[2])"):
+            plan = "\n".join(r[0] for r in c.execute(
+                f"explain select p from docs order by p <-> {query} limit 5"))
+            assert "Index" in plan and "Sort" not in plan, plan
+            assert ("InitPlan" in plan) == query.startswith("(select"), plan
+        assert dict(c.execute("""select proname, provolatile::text || proisstrict from pg_proc
+            where proname in ('pgt_tokenize', 'pgt_embed_ids', 'pgt_embed')""").fetchall()) == {
+            "pgt_tokenize": "sfalse", "pgt_embed_ids": "sfalse", "pgt_embed": "strue"}
+
+
+def test_changed_weights_give_a_warning(db, art, capsys):
+    load(KEY, dsn=db)
+    assert "recompute" not in capsys.readouterr().out
+    meta = json.loads((art / f"{KEY}_meta.json").read_text())
+    word = bytearray((art / f"{KEY}_word.bin").read_bytes())
+    word[-1] ^= 1       # the last piece, which the self-test does not use
+    (art / f"{KEY}_word.bin").write_bytes(word)
+    sign_artifacts(art)
+    with pytest.raises(LoadError):
+        load(KEY, dsn=db, skip_weights=True)
+    assert "recompute" not in capsys.readouterr().out   # nothing was replaced
+    load(KEY, dsn=db)
+    out = capsys.readouterr().out
+    assert "reconnect the sessions" in out and "recompute the embeddings" in out and meta["revision"] in out
+    with session(db) as c:
+        c.execute("update pgt_model set meta = meta - 'files'")   # as 0.3 stored it
+    load(KEY, dsn=db)
+    assert "docs/upgrading.md" in capsys.readouterr().out
 
 
 # --- upgrades from 0.3 --------------------------------------------------------

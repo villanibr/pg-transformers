@@ -11,14 +11,19 @@
 # pos_offset: 0 for BERT, 2 for RoBERTa-family position numbering.
 #
 # Variant entries: `base = "<key>"` inherits every field from that entry
-# (local fields override). `quant = "int8"` selects weight-only int8:
+# except `min_cosine` (local fields override). `quant = "int8"` selects weight-only int8:
 # linear weights and the word table are stored as int8 with one f32 scale
 # per output row, dequantized on the fly in the kernel. 4x smaller, faster,
-# but no longer bit-exact vs the fp32 original; `min_cosine` is the verify
-# threshold (exact models use the 0.999 default).
+# but no longer bit-exact vs the fp32 original. `min_cosine` overrides the
+# lowest cosine that load and verify accept (registry.py has the defaults).
+#
+# revision: the HuggingFace commit that export downloads. Another one can have
+# other weights, and stored embeddings would no longer match new ones, so
+# changing it means recomputing them.
 
 [all-minilm]
 hf_id = "sentence-transformers/all-MiniLM-L6-v2"
+revision = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 license = "Apache-2.0"
 params = "22M"
 languages = "English"
@@ -35,6 +40,7 @@ tokenizer = "wordpiece"
 
 [serafim-100m]
 hf_id = "PORTULAN/serafim-100m-portuguese-pt-sentence-encoder-ir"
+revision = "f27c45d197ea6541dd071b1d992ec91776ee76bd"
 license = "MIT"
 params = "100M"
 languages = "Portuguese"
@@ -51,6 +57,7 @@ tokenizer = "wordpiece"
 
 [serafim-335m]
 hf_id = "PORTULAN/serafim-335m-portuguese-pt-sentence-encoder-ir"
+revision = "222eaea5c8df6b61d8032ffffaa9bc9febd35a2e"
 license = "MIT"
 params = "335M"
 languages = "Portuguese"
@@ -67,6 +74,7 @@ tokenizer = "wordpiece"
 
 [multilingual-minilm]
 hf_id = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+revision = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
 license = "Apache-2.0"
 params = "118M"
 languages = "multilingual (50+)"
@@ -83,6 +91,7 @@ tokenizer = "spm"
 
 [multilingual-e5-small]
 hf_id = "intfloat/multilingual-e5-small"
+revision = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
 license = "MIT"
 params = "118M"
 languages = "multilingual (94)"
@@ -99,6 +108,7 @@ tokenizer = "spm"
 
 [bge-m3]
 hf_id = "BAAI/bge-m3"
+revision = "5617a9f61b028005a4858fdac845db406aefb181"
 license = "MIT"
 params = "568M"
 languages = "multilingual (100+)"
@@ -116,29 +126,23 @@ tokenizer = "spm"
 [all-minilm-int8]
 base = "all-minilm"
 quant = "int8"
-min_cosine = 0.995
 
 [serafim-100m-int8]
 base = "serafim-100m"
 quant = "int8"
-min_cosine = 0.995
 
 [serafim-335m-int8]
 base = "serafim-335m"
 quant = "int8"
-min_cosine = 0.995
 
 [multilingual-minilm-int8]
 base = "multilingual-minilm"
 quant = "int8"
-min_cosine = 0.995
 
 [multilingual-e5-small-int8]
 base = "multilingual-e5-small"
 quant = "int8"
-min_cosine = 0.995
 
 [bge-m3-int8]
 base = "bge-m3"
 quant = "int8"
-min_cosine = 0.995

@@ -27,9 +27,13 @@ select pgt_embed('bge-m3', 'The contract was terminated for cause.');
 
 -- with pgvector: top 5 most similar contracts, no services involved
 select id from contracts
-order by embedding <=> pgt_embed('bge-m3', 'early termination')::vector
+order by embedding <=> (select pgt_embed('bge-m3', 'early termination')::vector)
 limit 5;
 ```
+
+Keep the `(select ...)` around `pgt_embed` in a search. It makes PostgreSQL
+compute the query embedding once. Without it, a query that does not use the
+index runs the model again for every row.
 
 The goal is convenience, not throughput: text is embedded where it already
 lives, in SQL, with no ETL pipeline, no embedding service to deploy, and no
@@ -60,14 +64,19 @@ numbers.
 
 All six registered models are ported and verified end to end in-DB:
 
-| Key | Base model | Params | Dim | Languages | License | Tokenizer parity | Cosine vs PyTorch |
-|---|---|---|---|---|---|---|---|
-| `all-minilm` | [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | 22M | 384 | English | Apache-2.0 | exact (86/86) | 1.000000 |
-| `serafim-100m` | [serafim-100m-ir](https://huggingface.co/PORTULAN/serafim-100m-portuguese-pt-sentence-encoder-ir) | 100M | 768 | Portuguese | MIT | exact (86/86) | 1.000000 |
-| `multilingual-minilm` | [paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) | 118M | 384 | 50+ | Apache-2.0 | exact (86/86) | 1.000000 |
-| `multilingual-e5-small` | [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) | 118M | 384 | 94 | MIT | exact (86/86) | 1.000000 |
-| `serafim-335m` | [serafim-335m-ir](https://huggingface.co/PORTULAN/serafim-335m-portuguese-pt-sentence-encoder-ir) | 335M | 1024 | Portuguese | MIT | exact (86/86) | 1.000000 |
-| `bge-m3` | [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) | 568M | 1024 | 100+ | MIT | exact (86/86) | 1.000000 |
+| Key | Base model | Params | Dim | Max tokens | Languages | License | Tokenizer parity | Cosine vs PyTorch |
+|---|---|---|---|---|---|---|---|---|
+| `all-minilm` | [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | 22M | 384 | 256 | English | Apache-2.0 | exact (86/86) | 1.000000 |
+| `serafim-100m` | [serafim-100m-ir](https://huggingface.co/PORTULAN/serafim-100m-portuguese-pt-sentence-encoder-ir) | 100M | 768 | 512 (128) | Portuguese | MIT | exact (86/86) | 1.000000 |
+| `multilingual-minilm` | [paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) | 118M | 384 | 128 | 50+ | Apache-2.0 | exact (86/86) | 1.000000 |
+| `multilingual-e5-small` | [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) | 118M | 384 | 512 | 94 | MIT | exact (86/86) | 1.000000 |
+| `serafim-335m` | [serafim-335m-ir](https://huggingface.co/PORTULAN/serafim-335m-portuguese-pt-sentence-encoder-ir) | 335M | 1024 | 512 (128) | Portuguese | MIT | exact (86/86) | 1.000000 |
+| `bge-m3` | [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) | 568M | 1024 | 512 (8192) | 100+ | MIT | exact (86/86) | 1.000000 |
+
+Text after the maximum number of tokens is ignored, with no warning. The
+numbers in parentheses are the default limits of the original models in
+sentence-transformers, where they differ (see
+[Mixing with other runtimes](#mixing-with-other-runtimes)).
 
 Measured with 0.4.0 on PostgreSQL 17 + plv8 3.2.4 (Arm) with the full test suite (`pytest
 tests/`): exact token-id match on every reference text, end-to-end cosine
@@ -99,7 +108,7 @@ retrained variant, so its vectors live in the model's original embedding
 space. A common setup is to bulk-embed documents outside the database
 (PyTorch or ONNX Runtime on a GPU, an embedding API serving the same
 model) and use pg-transformers only at query time, or the other way
-around. Three rules make it safe:
+around. Four rules make it safe:
 
 - Same base model on both sides, same weights. Never mix vectors across
   models.
@@ -113,6 +122,11 @@ around. Three rules make it safe:
   texts with `multilingual-e5-small`). Remove whitespace from the end of the
   texts on both sides, and compare the token ids of a few texts with
   `pgt_tokenize` before you mix vectors.
+- Same token limit on both sides. In sentence-transformers, set
+  `model.max_seq_length` to the maximum in the table above. By default the
+  Serafim models read 128 tokens there and `bge-m3` 8192, while this port
+  reads 512, so longer texts get different vectors: cosine 0.76 to 0.83 on 13
+  reference texts of `serafim-100m`.
 - Pick the wasm variant by how sensitive your ranking is. The fp32
   kernels deviate from the PyTorch vectors by about 0.1 degree (cosine
   0.999999), less than typical GPU fp16 noise; mix them freely. The int8
@@ -288,13 +302,104 @@ select pgt_embed('all-minilm', 'some text');    -- float4[384]
 select pgt_tokenize('all-minilm', 'some text'); -- HF-identical token ids
 ```
 
-Pair with [pgvector](https://github.com/pgvector/pgvector) for indexing and
-similarity search. `load` runs in one transaction: if it fails, the database
+`load` runs in one transaction: if it fails, the database
 stays as it was. Weights load once per session and are cached in
 `globalThis`; use a connection pooler (RDS Proxy, pgbouncer in session mode)
 so sessions live long.
 
-## Upgrading from 0.3 or older
+## Search over your own table
+
+This needs [pgvector](https://github.com/pgvector/pgvector). The Docker
+database from above does not include it; install it there with:
+
+```sh
+docker compose -f docker/compose.yml exec db \
+  sh -c 'apt-get update && apt-get install -y postgresql-17-pgvector'
+```
+
+Take a table `contracts (id, body)`. A trigger keeps the embedding of every
+new or changed text current. Each of those writes waits for the model.
+
+```sql
+create extension if not exists vector;
+alter table contracts add column embedding vector(384);  -- the model's Dim
+
+create function contracts_embed() returns trigger language plpgsql as $$
+begin
+  new.embedding := pgt_embed('all-minilm', new.body)::vector;
+  return new;
+end $$;
+create trigger contracts_embed before insert or update of body on contracts
+  for each row execute function contracts_embed();
+```
+
+Fill in the rows that already exist. This procedure commits every 50 rows, so
+nothing is lost when it stops: call it again and it continues. To go faster,
+call it from several sessions at the same time. Each one uses one core and
+holds its own copy of the model (see RAM in the benchmarks).
+
+```sql
+create index contracts_todo on contracts (id)
+  where embedding is null and body is not null;
+
+create procedure contracts_backfill() language plpgsql as $$
+begin
+  loop
+    update contracts set embedding = pgt_embed('all-minilm', body)::vector
+    where id = any (array(select id from contracts
+                          where embedding is null and body is not null
+                          order by id limit 50 for update skip locked));
+    exit when not found;
+    commit;
+  end loop;
+end $$;
+```
+
+Run this statement alone, outside a transaction block, because the procedure
+commits:
+
+```sql
+call contracts_backfill();
+```
+
+It skips rows that another transaction has locked at that moment. So when all
+the sessions are done, run a last update, which waits for such rows and
+usually finds none. Then create the search index:
+
+```sql
+update contracts set embedding = pgt_embed('all-minilm', body)::vector
+where embedding is null and body is not null;
+
+drop index contracts_todo;
+create index on contracts using hnsw (embedding vector_cosine_ops);
+```
+
+And search:
+
+```sql
+select id, body from contracts
+where embedding is not null
+order by embedding <=> (select pgt_embed('all-minilm', 'early termination')::vector)
+limit 5;
+```
+
+A NULL text gets a NULL embedding. Do not mark `pgt_embed` as `IMMUTABLE` to
+use it in a generated column: PostgreSQL computes such columns again during a
+restore, possibly before the model tables have their rows, and your table can
+then come back empty.
+
+## Upgrading
+
+From 0.4.0: `git pull`, `pip install -e .`, then `pg-transformers load` with
+every installed model. That replaces the SQL functions and stores the new,
+stricter limit for fp32 models. 0.4.1 fixes the HuggingFace revision of each
+model, so `load` may ask you to export a model again. Stored embeddings stay
+valid unless `load` prints a warning that the weights or the tokenizer
+changed. In that case, first reconnect the sessions that use the model, because
+an open session keeps its old copy, and then recompute the embeddings.
+`pgt_embed` now returns NULL for a NULL text; it raised an error before.
+
+### From 0.3 or older
 
 Export and load every installed model again, in one `load` command, then
 reconnect your sessions. Models stored by older releases are refused until you
@@ -334,8 +439,8 @@ against the real HF config. See [docs/adding-a-model.md](docs/adding-a-model.md)
 ## Deployment targets
 
 The requirement is a capability, not a provider: plv8 whose V8 has
-WebAssembly+SIMD, and enough memory for your model. `sql/probe.sql` answers
-it in seconds. Verified so far: self-hosted PostgreSQL 17, AWS Aurora
+WebAssembly+SIMD, and enough memory for your model. `sql/probe.sql` checks
+the first part in seconds. Verified so far: self-hosted PostgreSQL 17, AWS Aurora
 PostgreSQL 18.3 and 17.9, AWS RDS PostgreSQL 17.10. The support matrix and
 provider notes live in [docs/deployment](docs/deployment/README.md), and
 matrix rows are community-contributed: run the probe on your provider and

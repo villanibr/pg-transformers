@@ -2,7 +2,7 @@
 
 pg-transformers runs anywhere the [capability contract](requirements.md)
 holds: plv8 with wasm+SIMD, and enough memory. `sql/probe.sql` answers "does
-my PostgreSQL support this?" in ten seconds, on any provider, including ones
+my PostgreSQL support this?" in ten seconds (except the memory, which it cannot check), on any provider, including ones
 not listed here.
 
 ## Support matrix

@@ -22,11 +22,13 @@ ports without code changes.
    `num_hidden_layers` -> `layers`, `intermediate_size` -> `intermediate`,
    `num_attention_heads` -> `heads`, `layer_norm_eps` -> `ln_eps`).
    `pos_offset` is 0 for BERT, 2 for RoBERTa-family. `max_tokens` is the
-   sentence-transformers `max_seq_length`. Don't worry about typos: the
-   exporter validates every dim against the real config and fails loudly.
-   An optional `revision` (a HuggingFace commit) fixes the version to export;
-   without it the exporter takes the newest one and records it in the meta.
-   Offline, it takes the one in the HuggingFace cache.
+   sentence-transformers `max_seq_length`; the exporter prints a note when they
+   differ. It checks the values copied from `config.json` and stops on a
+   mismatch. A wrong `pos_offset` or `pooling` shows up only later, when `load`
+   refuses the model.
+   Set `revision` to the HuggingFace commit you tested. Without it the exporter
+   takes the newest one (offline, the one in the HuggingFace cache) and records
+   it in the meta.
 
 2. Build and convert:
 
@@ -53,13 +55,12 @@ ports without code changes.
 
 ## int8 variants
 
-Any model gets a weight-only int8 variant with a three-line registry entry:
+Any model gets a weight-only int8 variant with a two-line registry entry:
 
 ```toml
 [my-model-int8]
-base = "my-model"       # inherits every field
+base = "my-model"       # inherits every field except min_cosine
 quant = "int8"
-min_cosine = 0.99       # verify threshold vs the fp32 original
 ```
 
 Linear weights and the word table are stored as int8 with one f32 scale per
@@ -72,8 +73,8 @@ blocks), which is the relaxed int8 dot's deterministic envelope, so each
 16 columns cost a single SDOT on Arm. On x86 `pgt_load` keeps int8 models
 on the baseline kernel, which V8 lowers better there. This makes the int8
 variants the fastest ones. The port is no longer bit-exact, so `verify`
-checks cosine against the fp32 PyTorch ground truth using `min_cosine`
-instead of the 0.999 exact-port default; state the measured worst-case
+checks cosine against the fp32 PyTorch ground truth with a limit of 0.995
+instead of the 0.99999 for exact ports (`min_cosine` in the entry overrides it); state the measured worst-case
 cosine in your PR. Export reuses the base model's tokenizer and reference
 artifacts when they are present. The kernel mechanics behind all of this
 are in [kernel-notes.md](kernel-notes.md).
@@ -84,5 +85,5 @@ Per-session memory is roughly the f32 weight bytes plus activations and
 tokenizer data: `4 * (vocab_size * hidden + layers * (12 * hidden^2 + ...))`.
 Measured RSS reference points: 22M params = ~0.24GB, 100M = ~0.60GB,
 118M with a 250k vocab = ~0.73GB, 335M = ~1.5GB, 568M = ~2.4GB; int8
-variants ~0.11/0.29/0.37/0.56/0.79GB. Check the target's memory
-with `sql/probe.sql` before porting something big.
+variants ~0.11/0.29/0.37/0.56/0.79GB. Check the target's free
+memory before porting something big; `sql/probe.sql` cannot tell.

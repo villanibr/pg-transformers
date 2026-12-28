@@ -22,7 +22,7 @@ dot-product instructions:
 This makes the int8 variants the fastest as well as the smallest models.
 The port is no longer bit-exact against the fp32 original, so `verify`
 checks worst-case cosine against the PyTorch ground truth instead
-(`min_cosine` in `models.toml`, 0.995 for the shipped models; measured
+(0.995, `MIN_COSINE` in `pg_transformers/registry.py`; measured
 worst cases are in the README benchmark tables). int8 models also spend a
 moment in `pgt_load` precomputing weight row sums, part of moving the
 activation zero-point out of the inner loop.

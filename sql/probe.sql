@@ -52,8 +52,10 @@ CREATE OR REPLACE FUNCTION pgt_probe() RETURNS text LANGUAGE plv8 AS $js$
              : 'not available; baseline SIMD kernels used');
   } catch (e) { line(true, 'wasm relaxed SIMD (optional)', 'not available: ' + e); }
 
-  // 5. memory headroom (bge-m3 needs ~2.3GB in-wasm, int8 variant ~0.6GB;
-  //    serafim ~0.45GB / 0.11GB; minilm ~0.1GB / 0.03GB)
+  // 5. address space for a model (bge-m3 needs ~2.3GB in-wasm). This does not
+  //    show that the server has the RAM. Do not touch the pages to find out:
+  //    on a server without it, the kernel would kill the backend, and
+  //    PostgreSQL would restart every session.
   var mb = 0;
   try {
     for (var pages of [2048, 8192, 16384, 40960]) {  // 128MB..2.5GB
@@ -62,8 +64,8 @@ CREATE OR REPLACE FUNCTION pgt_probe() RETURNS text LANGUAGE plv8 AS $js$
       mb = pages / 16; mem = null; v = null;
     }
   } catch (e) {}
-  line(mb >= 128, 'wasm memory', mb + 'MB allocatable' +
-       (mb >= 2560 ? ' (all models incl. bge-m3)' : mb >= 512 ? ' (small/medium models)' : ''));
+  line(mb >= 128, 'wasm address space', mb + 'MB can be reserved (tried up to 2560MB)' +
+       '. Free RAM is NOT checked: compare it with the memory per session in docs/deployment/requirements.md');
 
   // 6. how bytea arrives from SQL (informational; the loader accepts both)
   try {

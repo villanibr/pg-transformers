@@ -561,7 +561,11 @@ CREATE OR REPLACE FUNCTION pgt_tok_spm(mkey text, input text) RETURNS int[] LANG
   return ids;
 $js$;
 
-CREATE OR REPLACE FUNCTION pgt_tokenize(mkey text, input text) RETURNS int[] LANGUAGE plv8 AS $js$
+-- pgt_tokenize, pgt_embed_ids and pgt_embed are STABLE, so that a query can use an
+-- index with their result. Not IMMUTABLE: the result depends on the pgt_* tables,
+-- and a generated column would then make pg_restore call the model before those
+-- tables have their rows, which leaves the user's table empty.
+CREATE OR REPLACE FUNCTION pgt_tokenize(mkey text, input text) RETURNS int[] LANGUAGE plv8 STABLE AS $js$
   if (input === null || input === undefined) plv8.elog(ERROR, 'pgt_tokenize: the text is NULL');
   if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
   var kind = globalThis.__pgt2[mkey].kind;
@@ -571,7 +575,7 @@ $js$;
 
 -- Embeds token ids. Refuses ids the model has no row for, more ids than it has
 -- positions for, and any result that is not a finite unit vector.
-CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] LANGUAGE plv8 AS $js$
+CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] LANGUAGE plv8 STABLE AS $js$
   if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
   var m = globalThis.__pgt2[mkey], ex = m.ex, H = ex.hidden(), V = m.meta.V, max = ex.max_tokens();
   if (!ids || ids.length === 0) plv8.elog(ERROR, 'pgt_embed_ids: the id array is NULL or empty');
@@ -590,7 +594,8 @@ CREATE OR REPLACE FUNCTION pgt_embed_ids(mkey text, ids int[]) RETURNS float4[] 
   return out;
 $js$;
 
-CREATE OR REPLACE FUNCTION pgt_embed(mkey text, input text) RETURNS float4[] LANGUAGE plv8 AS $js$
+-- STRICT: a NULL text gives a NULL embedding, so one does not abort a whole UPDATE
+CREATE OR REPLACE FUNCTION pgt_embed(mkey text, input text) RETURNS float4[] LANGUAGE plv8 STABLE STRICT AS $js$
   var ids = plv8.find_function("pgt_tokenize(text,text)")(mkey, input);
   return plv8.find_function("pgt_embed_ids(text,int[])")(mkey, ids);
 $js$;

@@ -27,9 +27,7 @@ def verify(key, dsn=None, refs_emb=0, thru_long=20, thru_short=40, flavor=None):
     art = registry.artifacts_dir()
     refs = json.load(open(os.path.join(art, f"{key}_refs.json"), encoding="utf-8"))
     emb_refs = refs if refs_emb <= 0 else refs[:: max(1, len(refs) // refs_emb)][:refs_emb]
-    # exact (fp32) ports must hit 0.999; quantized variants declare their own
-    # threshold in the registry (min_cosine)
-    thr = float(registry.model(key).get("min_cosine", 0.999))
+    thr = float(registry.model(key)["min_cosine"])
 
     conn = psycopg.connect(dsn or registry.default_dsn(), autocommit=True)
     cur = conn.cursor()

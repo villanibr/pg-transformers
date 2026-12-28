@@ -3,6 +3,10 @@ truth for model config; kernel/build.rs reads the same file."""
 import os
 import tomllib
 
+# lowest cosine with the PyTorch embedding that pgt_load and verify accept, by
+# `quant`, unless the entry sets min_cosine itself
+MIN_COSINE = {None: 0.99999, "int8": 0.995}
+
 def repo_root():
     return os.environ.get(
         "PGT_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,9 +31,13 @@ def load_registry():
         if "base" in m:
             if m["base"] not in raw:
                 raise KeyError(f"{k}.base = '{m['base']}' not in {registry_path()}")
+            # min_cosine is not inherited: a limit for fp32 is too strict for int8
             reg[k] = {**raw[m["base"]], **m}
+            if "min_cosine" not in m:
+                reg[k].pop("min_cosine", None)
         else:
             reg[k] = dict(m)
+        reg[k].setdefault("min_cosine", MIN_COSINE[reg[k].get("quant") or None])
     return reg
 
 def model(key):

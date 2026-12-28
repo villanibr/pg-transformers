@@ -8,7 +8,8 @@ services:
   db:
     image: ghcr.io/villanibr/postgres-plv8:${PGT_PLV8_TAG:-17-3.2.5}
     ports:
-      - "5432:5432"
+      # only this machine: the database has a superuser without a password
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
     shm_size: 1g

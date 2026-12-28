@@ -16,7 +16,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from pg_transformers import wasm_check
+from pg_transformers import registry, wasm_check
 from pg_transformers.verify import cosine_and_norm
 
 # int8 kernels need H and I to be multiples of 128
@@ -64,6 +64,7 @@ def tiny(tmp_path_factory):
     (root / "models.toml").write_text(REGISTRY)
     art = root / "artifacts"
     env = {k: v for k, v in os.environ.items() if k != "PGT_ARTIFACTS"}
+    env["CARGO_TARGET_DIR"] = str(root / "elsewhere")   # build.sh must not follow it
     r = subprocess.run(["sh", "kernel/build.sh"], cwd=root, env=env, text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert r.returncode == 0, r.stdout[-3000:]
@@ -145,6 +146,18 @@ def test_built_kernels_have_the_exports(tiny):
     art, _ = tiny
     for name in ("tiny.wasm", "tiny.relaxed.wasm", "tiny-int8.wasm", "tiny-int8.relaxed.wasm"):
         assert wasm_check.missing((art / name).read_bytes()) == []
+    # the same bytes twice: build.sh installed something other than its last build
+    for key in ("tiny", "tiny-int8"):
+        assert (art / f"{key}.wasm").read_bytes() != (art / f"{key}.relaxed.wasm").read_bytes()
+
+
+def test_min_cosine_is_not_inherited(tmp_path, monkeypatch):
+    path = tmp_path / "models.toml"
+    path.write_text('[a]\nmin_cosine = 0.9999\n[b]\nbase = "a"\nquant = "int8"\n'
+                    '[c]\nbase = "a"\nmin_cosine = 0.99\n[d]\nhidden = 1\n')
+    monkeypatch.setenv("PGT_REGISTRY", str(path))
+    assert {k: m["min_cosine"] for k, m in registry.load_registry().items()} == {
+        "a": 0.9999, "b": 0.995, "c": 0.99, "d": 0.99999}
 
 
 # --- wasm_check -------------------------------------------------------------

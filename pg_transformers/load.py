@@ -55,8 +55,9 @@ def load(keys, dsn=None, skip_weights=False, allow_stale_models=False):
         cur.execute("select pg_advisory_xact_lock(hashtext('pg-transformers load'))")
         with open(registry.sql_path(), encoding="utf-8") as f:
             cur.execute(f.read())
-        _check_stale(cur, keys, allow_stale_models)
+        warnings = _check_stale(cur, keys, allow_stale_models)
         for m in models:
+            warnings += _vectors_changed(cur, m)
             _store(cur, m, skip_weights)
             _check_stored(cur, m)   # adds the checksums to m.meta
             cur.execute("update pgt_model set meta=%s where key=%s", (_dump(m.meta), m.key))
@@ -67,6 +68,8 @@ def load(keys, dsn=None, skip_weights=False, allow_stale_models=False):
             print(cur.fetchone()[0])
             # one copy at a time: big models would add up in this backend
             cur.execute("do $$ globalThis.__pgt2 = {}; $$ language plv8")
+    for w in warnings:   # only now is the replacement certain
+        print(f"  warning: {w}")
 
 
 def selftest(refs, maxn, pos_offset=0):
@@ -130,7 +133,7 @@ class _Artifacts:
         except ValueError as e:  # includes broken JSON and UTF-8
             raise LoadError(f"{key}: broken artifact: {e}") from e
         self.meta["selftest"] = selftest(refs, self.meta["maxn"], self.meta["pos_offset"])
-        self.meta["min_cosine"] = float(registry.model(key).get("min_cosine", 0.999))
+        self.meta["min_cosine"] = float(registry.model(key)["min_cosine"])
         self.meta["digest"] = self._digest()
 
     def _read(self, name, mode="r"):
@@ -214,14 +217,32 @@ def _check_stale(cur, keys, allow):
                 "and coalesce(meta->>'format', '1') <> %s order by key", (keys, str(FORMAT)))
     stale = [r[0] for r in cur.fetchall()]
     if not stale:
-        return
+        return []
     names = " ".join(stale)
     if not allow:
         raise LoadError(
             f"this database also holds models in an older format, which would stop working: "
             f"{names}. Export them again and load everything in one command (pg-transformers "
             f"load {' '.join(keys)} {names}), or pass --allow-stale-models")
-    print(f"  warning: these models stop working until you load them again: {names}")
+    return [f"these models stop working until you load them again: {names}"]
+
+
+def _vectors_changed(cur, m):
+    """[warning] when stored embeddings may not match the new model, else [].
+    Nothing else would tell: the new model passes its own checks."""
+    cur.execute("select meta->'files', meta->>'revision' from pgt_model where key=%s", (m.key,))
+    row = cur.fetchone()
+    if row is None:
+        return []
+    old, revision = row
+    if not old:
+        return [f"{m.key} was stored by a release before 0.4; docs/upgrading.md says which "
+                "embeddings made with it to recompute"]
+    if all(old.get(n) == m.meta["files"][n] for n in artifact_files(m.meta) if n != "refs.json"):
+        return []
+    return [f"the weights or the tokenizer of {m.key} changed (revision {revision}, now "
+            f"{m.meta.get('revision')}); reconnect the sessions that use it, then recompute "
+            "the embeddings made with it"]
 
 
 def _store(cur, m, skip_weights):

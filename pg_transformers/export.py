@@ -53,6 +53,9 @@ def export(key):
     print(f"=== {key} ({hf_id} @ {revision[:12]}) ===", flush=True)
 
     st = SentenceTransformer(hf_id, device="cpu", revision=revision)
+    if st.max_seq_length != maxn:
+        print(f"  note: this port reads {maxn} tokens, the original {st.max_seq_length}; longer "
+              "texts get other vectors than with sentence-transformers' default", flush=True)
     st.max_seq_length = maxn
     tok = AutoTokenizer.from_pretrained(hf_id, revision=revision)
     encoder = st[0].auto_model

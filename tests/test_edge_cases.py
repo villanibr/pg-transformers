@@ -204,7 +204,7 @@ class Model:
                 pytest.fail(f"PGT_MODELS names {key}, but it is not exported")
             pytest.skip(f"no artifacts for {key}; run export+load first")
         m = registry.model(key.removesuffix("+chars"))
-        meta = {"maxn": m["max_tokens"], "hf_id": m["hf_id"]} if only else json.load(open(path))
+        meta = {"maxn": m["max_tokens"], "hf_id": m["hf_id"], "revision": m.get("revision")} if only else json.load(open(path))
         self.key, self.maxn = key, meta["maxn"]
         self.tok = AutoTokenizer.from_pretrained(meta["hf_id"], revision=meta.get("revision"))
         if key.endswith("+chars"):

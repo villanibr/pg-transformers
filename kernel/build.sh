@@ -11,6 +11,8 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 cd "$(dirname "$0")"
 KEYS="${*:-$(python3 -c "import tomllib; print(' '.join(tomllib.load(open('../models.toml','rb'))))")}"
+# --target-dir below: CARGO_TARGET_DIR would put the kernel elsewhere, and this
+# script would install the one an earlier build left here
 BUILT=target/wasm32-unknown-unknown/release/pgt_kernel.wasm
 # Check the exports before copying, so a kernel the loader cannot use never
 # replaces a good one.
@@ -20,10 +22,10 @@ install_wasm() {
 }
 for k in $KEYS; do
   PGT_MODEL="$k" RUSTFLAGS="-C target-feature=+simd128" \
-    cargo build --release --target wasm32-unknown-unknown
+    cargo build --release --target wasm32-unknown-unknown --target-dir target
   install_wasm "$OUT/$k.wasm"
   PGT_MODEL="$k" RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" \
-    cargo build --release --target wasm32-unknown-unknown
+    cargo build --release --target wasm32-unknown-unknown --target-dir target
   install_wasm "$OUT/$k.relaxed.wasm"
   echo "built $OUT/$k.wasm ($(wc -c < "$OUT/$k.wasm") bytes)" \
        "+ $k.relaxed.wasm ($(wc -c < "$OUT/$k.relaxed.wasm") bytes)"

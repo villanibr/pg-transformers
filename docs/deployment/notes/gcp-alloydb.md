@@ -13,8 +13,8 @@ primary instance (2026-08).
   row.
 - **No `plv8.memory_limit` GUC exists** on AlloyDB (`SHOW` errors with
   "unrecognized configuration parameter"), unlike AWS builds which pin it to
-  256 MB. The probe allocated the full 2560 MB it tries, so every registered
-  model including `bge-m3` fp32 fits.
+  256 MB. The probe could reserve the full 2560 MB it tries, so no limit
+  stops `bge-m3` fp32. Whether it fits depends on the free RAM of the instance.
 - bytea arrives in plv8 as `Uint8Array`, and `globalThis` persists across
   calls within a session, so per-session weight caching behaves as designed.
 - AlloyDB's own AI surface does not replace this. `ml_predict_row()` and
