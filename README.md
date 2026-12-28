@@ -517,10 +517,11 @@ pip install -e .
 pg-transformers load all-minilm bge-m3    # every installed model, in one command
 ```
 
-This adds `pgt_chunks`. The models did not change: stored embeddings stay
-exactly as valid as they were. `load` needs the files in `artifacts/`; if you
-deleted them, run the build and the export from the [Quickstart](#quickstart)
-first.
+This adds `pgt_chunks`. The models did not change, so stored embeddings stay
+valid. `load` needs the files in `artifacts/`; if you deleted them, run the
+build and the export from the [Quickstart](#quickstart) first. If `load` prints
+a warning that the weights or the tokenizer changed, reconnect the sessions that
+use the models and recompute the embeddings.
 
 The Docker images include pgvector since 0.6.0. To move the database from the
 repository to the new image, make a backup and run this while the old container
@@ -528,8 +529,12 @@ still exists. Do not run `docker compose down` first: the new container would
 start empty.
 
 ```sh
-docker compose -f docker/compose.yml up -d --pull always --wait
+docker compose -f docker/compose.yml images      # the tag you run now
+PGT_PLV8_TAG=17-3.2.5 docker compose -f docker/compose.yml up -d --pull always --wait
 ```
+
+Put the tag from the first command in the second one. With another PostgreSQL
+version, the new container starts empty or does not start.
 
 If you had installed pgvector in the old container, also run
 `alter extension vector update;` in each database that uses it, and read the
@@ -539,18 +544,15 @@ If you had installed pgvector in the old container, also run
 
 As above, but build the kernels before `load`, because 0.5 made them faster:
 `kernel/build.sh all-minilm bge-m3`. Afterwards reconnect the sessions that use
-the models, because an open session keeps the old kernel. The weights did not change, so `load` leaves them where they
-are, and you need no new export. Two exceptions, which `load` tells you about:
+the models, because an open session keeps the old kernel. The weights did not
+change, so `load` leaves them where they are, and you need no new export. One
+exception: models exported by 0.4.0 may come from another HuggingFace revision
+than the one that `models.toml` fixes since 0.4.1. `load` then asks you to
+export the model again.
 
-- Models exported by 0.4.0 may come from another HuggingFace revision than the
-  one that `models.toml` fixes since 0.4.1. `load` then asks you to export the
-  model again.
-- If `load` prints a warning that the weights or the tokenizer changed,
-  recompute the embeddings after you reconnect the sessions.
-
-Otherwise stored embeddings stay valid. The fp32 models return the same
-embeddings up to float rounding (cosine 1.000000 with the old ones, but not
-equal with `=`). The int8 models round a little differently: on the 86
+Without a warning from `load`, stored embeddings stay valid. The fp32 models
+return the same embeddings up to float rounding (cosine 1.000000 with the old
+ones, but not equal with `=`). The int8 models round a little differently: on the 86
 reference texts, the new vector of a text has a cosine of at least 0.9977 with
 the old one (0.999 without `bge-m3-int8`). That is less than what int8 already
 differs from the original model, so you can search old vectors with new queries.

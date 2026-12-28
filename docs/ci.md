@@ -51,9 +51,14 @@ run keeps its images as `<tag>-<run id>`, and the last images without pgvector
 are `17-3.2.5-0.5.0`, `18-3.2.5-0.5.0`, `19-3.2.5-0.5.0` and `16-3.1.10-base`:
 
 ```sh
-docker buildx imagetools create -t ghcr.io/villanibr/postgres-plv8:17-3.2.5 \
-  ghcr.io/villanibr/postgres-plv8:17-3.2.5-<run id>
+image=ghcr.io/villanibr/postgres-plv8
+docker buildx imagetools create -t $image:17-3.2.5 -t $image:17 -t $image:latest \
+  $image:17-3.2.5-<run id>
 ```
+
+Use a run that passed. `17` and `latest` follow `17-3.2.5`, `18` follows
+`18-3.2.5`, and `19` follows `19-3.2.5`. If the last job of `build-image` stops
+halfway, only some of the tags have moved: run that job again.
 
 ## Every week
 

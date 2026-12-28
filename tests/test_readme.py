@@ -22,8 +22,12 @@ CONTRACTS = {
     2: "Either party may end this agreement before its term with sixty days of notice.",
     3: "The tenant pays the rent on the fifth day of each month by bank transfer.",
     4: None,
+    # too long for the model, which does not see the last paragraph
+    5: " ".join(f"The rent of month {i} is due on day five and is paid by bank transfer." for i in range(30))
+       + "\n\n" + "Early termination. The tenant may terminate this contract early. " * 10,
 }
-ABOUT_TERMINATION = 2     # what the README searches for
+# the README searches for "early termination"
+BEST_BY_WHOLE_TEXT, BEST_BY_CHUNK = 2, 5
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(registry.artifacts_dir(), f"{KEY}_meta.json")),
@@ -34,10 +38,11 @@ def statements(title):
     """The SQL statements of one README section."""
     with open(os.path.join(os.path.dirname(HERE), "README.md"), encoding="utf-8") as f:
         section = re.search(rf"^## {title}\n(.*?)^## ", f.read(), re.M | re.S)[1]
-    sql = "\n".join(re.findall(r"^```sql\n(.*?)^```", section, re.M | re.S))
+    sql = "\n".join(re.findall(r"^```sql\n(.*?)^```", section, re.M | re.S | re.I))
     # a statement ends at a semicolon, except inside a $$ body
-    found = re.findall(r"(?:\$\$.*?\$\$|[^;$])+;", re.sub(r"--.*", "", sql), re.S)
-    return [s.strip() for s in found]
+    parts = re.split(r"((?:\$\$.*?\$\$|[^;$])+;)", re.sub(r"--.*", "", sql), flags=re.S)
+    assert not "".join(parts[::2]).strip(), parts[::2]     # nothing is left over
+    return [s.strip() for s in parts[1::2]]
 
 
 def run(conn, title):
@@ -61,16 +66,21 @@ def test_search_examples(empty_db):
         insert = "insert into contracts values (%s, %s)"
         c.cursor().executemany(insert, CONTRACTS.items())
 
-        assert [r[0] for r in run(c, "Search over your own table")][0] == ABOUT_TERMINATION
+        assert [r[0] for r in run(c, "Search over your own table")][0] == BEST_BY_WHOLE_TEXT
         assert c.execute("select array_agg(id) from contracts where embedding is null").fetchone()[0] == [4]
 
-        assert run(c, "Long documents")[0][0] == ABOUT_TERMINATION
-        chunked = "select array_agg(distinct contract_id order by contract_id) from contract_chunks"
-        assert c.execute(chunked).fetchone()[0] == [1, 2, 3]
+        contract, start_pos, chunk = run(c, "Long documents")[0][:3]
+        assert contract == BEST_BY_CHUNK and start_pos > 1 and "Early termination" in chunk
+        pieces = "select json_object_agg(contract_id, n) from " \
+                 "(select contract_id, count(*) as n from contract_chunks group by 1) t"
+        n = c.execute(pieces).fetchone()[0]
+        assert n.pop("5") > 2 and n == {"1": 1, "2": 1, "3": 1}
 
         # from here on the triggers do it
-        c.execute(insert, (5, CONTRACTS[1]))
+        c.execute(insert, (6, CONTRACTS[5]))
+        c.execute("update contracts set body = %s where id = 5", (CONTRACTS[1],))
         c.execute("update contracts set body = null where id = 1")
-        assert c.execute("select embedding is not null from contracts where id = 5").fetchone()[0]
-        assert c.execute("select embedding is null from contracts where id = 1").fetchone()[0]
-        assert c.execute(chunked).fetchone()[0] == [2, 3, 5]
+        assert c.execute("select array_agg(id order by id) from contracts where embedding is null"
+                         ).fetchone()[0] == [1, 4]
+        n = c.execute(pieces).fetchone()[0]
+        assert n.pop("6") > 2 and n == {"2": 1, "3": 1, "5": 1}
