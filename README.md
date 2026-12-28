@@ -529,12 +529,13 @@ still exists. Do not run `docker compose down` first: the new container would
 start empty.
 
 ```sh
-docker compose -f docker/compose.yml images      # the tag you run now
-PGT_PLV8_TAG=17-3.2.5 docker compose -f docker/compose.yml up -d --pull always --wait
+docker compose -f docker/compose.yml ps    # IMAGE ends with the tag you run now
+export PGT_PLV8_TAG=<that tag>             # like 17-3.2.5
+docker compose -f docker/compose.yml up -d --pull always --wait
 ```
 
-Put the tag from the first command in the second one. With another PostgreSQL
-version, the new container starts empty or does not start.
+Keep the tag: with another PostgreSQL version, the new container starts empty or
+does not start.
 
 If you had installed pgvector in the old container, also run
 `alter extension vector update;` in each database that uses it, and read the

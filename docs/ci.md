@@ -52,8 +52,8 @@ are `17-3.2.5-0.5.0`, `18-3.2.5-0.5.0`, `19-3.2.5-0.5.0` and `16-3.1.10-base`:
 
 ```sh
 image=ghcr.io/villanibr/postgres-plv8
-docker buildx imagetools create -t $image:17-3.2.5 -t $image:17 -t $image:latest \
-  $image:17-3.2.5-<run id>
+docker buildx imagetools create -t "${image}:17-3.2.5" -t "${image}:17" -t "${image}:latest" \
+  "${image}:17-3.2.5-<run id>"
 ```
 
 Use a run that passed. `17` and `latest` follow `17-3.2.5`, `18` follows
