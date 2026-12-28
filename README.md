@@ -57,7 +57,7 @@ only those texts; `verify` covers the whole corpus. Each model also has an
 int8 variant (weights compressed to 8-bit integers) that trades exact parity
 (worst cosine on the corpus 0.9959; `load` and `verify` refuse a model below
 0.995) for a 3x smaller memory footprint and the
-highest throughput of the set, up to 1.6x fp32; the benchmarks below have the
+highest throughput of the set, up to 1.8x fp32; the benchmarks below have the
 numbers.
 
 ## Models
@@ -164,24 +164,23 @@ the baseline SIMD kernels. `pgt_load` picks per session: relaxed when the
 V8 supports it, except for int8 models on x86, which run the baseline
 kernel everywhere (see below). The load message says which one you got.
 
-On a laptop (Apple M5 Max performance core, plv8 3.2.4). The speeds are from the
-v0.3.3 kernels and not yet measured again: 0.5.0 is faster, on Arm most of all
-for fp32. Cosine (the worse of the two flavors) and RAM are from 0.5.0:
+On a laptop (Apple M5 Max performance core, plv8 3.2.5, v0.5.0 kernels, best of
+three passes). Cosine is the worse of the two flavors:
 
 | Key | Cosine (worst) | RAM | relaxed: tok/s | query | baseline: tok/s | query |
 |---|---|---|---|---|---|---|
-| `all-minilm` | 1.000000 | 0.25GB | 2778 | 7.1 ms | 2302 | 8.6 ms |
-| `all-minilm-int8` | 0.9964 | 0.14GB | 4982 | 3.6 ms | 2017 | 9.6 ms |
-| `serafim-100m` | 1.000000 | 0.63GB | 330 | 52 ms | 284 | 61 ms |
-| `serafim-100m-int8` | 0.9989 | 0.32GB | 645 | 21 ms | 258 | 66 ms |
-| `multilingual-minilm` | 1.000000 | 0.70GB | 1478 | 12.7 ms | 1233 | 14.9 ms |
-| `multilingual-minilm-int8` | 0.9993 | 0.38GB | 2869 | 6.2 ms | 1061 | 16.7 ms |
-| `multilingual-e5-small` | 1.000000 | 0.75GB | 1044 | 13.6 ms | 962 | 15.0 ms |
-| `multilingual-e5-small-int8` | 0.9993 | 0.38GB | 1702 | 6.3 ms | 843 | 16.7 ms |
-| `serafim-335m` | 1.000000 | 1.5GB | 93 | 190 ms | 77 | 233 ms |
-| `serafim-335m-int8` | 0.9992 | 0.57GB | 190 | 73 ms | 71 | 232 ms |
-| `bge-m3` | 1.000000 | 2.5GB | 94 | 181 ms | 81 | 210 ms |
-| `bge-m3-int8` | 0.9959 | 0.85GB | 179 | 75 ms | 72 | 218 ms |
+| `all-minilm` | 1.000000 | 0.27GB | 3536 | 5.2 ms | 2565 | 7.4 ms |
+| `all-minilm-int8` | 0.9964 | 0.14GB | 4895 | 3.5 ms | 2006 | 9.5 ms |
+| `serafim-100m` | 1.000000 | 0.63GB | 471 | 38 ms | 327 | 54 ms |
+| `serafim-100m-int8` | 0.9989 | 0.32GB | 742 | 19.8 ms | 268 | 66 ms |
+| `multilingual-minilm` | 1.000000 | 0.70GB | 1966 | 9.3 ms | 1388 | 12.9 ms |
+| `multilingual-minilm-int8` | 0.9993 | 0.38GB | 2826 | 5.9 ms | 1056 | 16.7 ms |
+| `multilingual-e5-small` | 1.000000 | 0.75GB | 1506 | 9.2 ms | 1099 | 13.0 ms |
+| `multilingual-e5-small-int8` | 0.9993 | 0.38GB | 1903 | 6.1 ms | 886 | 16.5 ms |
+| `serafim-335m` | 1.000000 | 1.5GB | 122 | 151 ms | 90 | 204 ms |
+| `serafim-335m-int8` | 0.9992 | 0.57GB | 219 | 68 ms | 77 | 230 ms |
+| `bge-m3` | 1.000000 | 2.5GB | 122 | 143 ms | 89 | 191 ms |
+| `bge-m3-int8` | 0.9959 | 0.85GB | 218 | 64 ms | 77 | 216 ms |
 
 On server cores (EC2, PostgreSQL + plv8 in Docker, single session, v0.5.0
 kernels; cells are tokens/s and ms per query). "PG 18" is plv8 3.2.5 with
