@@ -34,11 +34,11 @@ pytestmark = pytest.mark.skipif(
     reason=f"no artifacts for {KEY}")
 
 
-def statements(title):
-    """The SQL statements of one README section."""
-    with open(os.path.join(os.path.dirname(HERE), "README.md"), encoding="utf-8") as f:
-        section = re.search(rf"^## {title}\n(.*?)^## ", f.read(), re.M | re.S)[1]
-    sql = "\n".join(re.findall(r"^``` *sql *\n(.*?)^```", section, re.M | re.S | re.I))
+def statements(title, path="README.md"):
+    """The SQL statements of one section of a document."""
+    with open(os.path.join(os.path.dirname(HERE), path), encoding="utf-8") as f:
+        section = re.search(rf"^## {title}\n(.*?)(?=^## |\Z)", f.read(), re.M | re.S)[1]
+    sql = "\n".join(re.findall(r"^ *``` *sql *\n(.*?)^ *```", section, re.M | re.S | re.I))
     # a statement ends at a semicolon, except inside a $$ body
     parts = re.split(r"((?:\$\$.*?\$\$|[^;$])+;)", re.sub(r"--.*", "", sql), flags=re.S)
     assert not "".join(parts[::2]).strip(), parts[::2]     # nothing is left over

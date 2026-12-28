@@ -40,8 +40,8 @@ PostgreSQL has these, it runs, whoever hosts it:
 4. **Long-lived sessions.** Weights load once per connection (sub-second for
    small models, a few seconds for bge-m3), followed by a short self-test,
    and are cached in `globalThis`.
-   Use a connection pooler (RDS Proxy, pgbouncer in session mode) so the
-   cache is reused. The cache is per model key: if one database has two
+   Use a connection pooler (pgbouncer, RDS Proxy) so the cache is reused; see
+   [Running in production](../production.md). The cache is per model key: if one database has two
    installations in different schemas with different models under the same key,
    do not use both in one session.
 

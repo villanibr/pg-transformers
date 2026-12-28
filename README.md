@@ -313,8 +313,9 @@ select pgt_tokenize('all-minilm', 'some text'); -- HF-identical token ids
 
 `load` runs in one transaction: if it fails, the database
 stays as it was. Weights load once per session and are cached in
-`globalThis`; use a connection pooler (RDS Proxy, pgbouncer in session mode)
-so sessions live long.
+`globalThis`; use a connection pooler (pgbouncer, RDS Proxy) so sessions live
+long. [docs/production.md](docs/production.md) shows how to set one up, which
+rights an application needs, and how to remove a model.
 
 ## Search over your own table
 
