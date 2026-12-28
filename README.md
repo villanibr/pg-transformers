@@ -73,7 +73,8 @@ All six registered models are ported and verified end to end in-DB:
 | `serafim-335m` | [serafim-335m-ir](https://huggingface.co/PORTULAN/serafim-335m-portuguese-pt-sentence-encoder-ir) | 335M | 1024 | 512 (128) | Portuguese | MIT | exact (86/86) | 1.000000 |
 | `bge-m3` | [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) | 568M | 1024 | 512 (8192) | 100+ | MIT | exact (86/86) | 1.000000 |
 
-Text after the maximum number of tokens is ignored, with no warning. The
+`pgt_embed` ignores text after the maximum number of tokens, with no warning; see
+[Long documents](#long-documents) for a way to search all of it. The
 numbers in parentheses are the default limits of the original models in
 sentence-transformers, where they differ (see
 [Mixing with other runtimes](#mixing-with-other-runtimes)).
@@ -395,6 +396,119 @@ A NULL text gets a NULL embedding. Do not mark `pgt_embed` as `IMMUTABLE` to
 use it in a generated column: PostgreSQL computes such columns again during a
 restore, possibly before the model tables have their rows, and your table can
 then come back empty.
+
+## Long documents
+
+`pgt_embed` reads only the first tokens of a text, up to the model's maximum
+(512 are roughly one page). `pgt_chunks` splits a longer text into pieces that
+fit, so that a search can find page 18 too:
+
+```sql
+select idx, start_pos, tokens, chunk
+from contracts, pgt_chunks('all-minilm', body)
+where id = 1
+order by idx;
+```
+
+- It prefers to cut at the end of a paragraph, then of a sentence, a line or a
+  word, as long as the piece is about half full. It cuts inside a word only if
+  the word is long, like a URL.
+- Each piece can repeat a little of the one before it, so that a sentence at a
+  cut keeps its context: up to a tenth of the room for text. `overlap => 0`
+  turns this off, and `overlap => 80` allows 80 tokens. Half of the room is the
+  most.
+- `start_pos` is where the piece starts in the text:
+  `substr(body, start_pos, length(chunk))` is the chunk.
+- `max_tokens => 64` makes smaller pieces. They are better at finding a fact that
+  takes one sentence, which gets lost among the other sentences of a full piece,
+  but they take more rows. In a small test (ten contracts of 90 sentences, one
+  search each, four int8 models), the right contract came first in 4 to 6 of 10
+  searches with 64 tokens, in 3 or 4 with the model's maximum, and in 0 or 1
+  without `pgt_chunks` (`bench/chunk_sizes.py`). Try a few sizes on your own
+  texts. At least 32 tokens must be left for text.
+- If you put something before each piece when you embed it, say so, and there
+  will be room for it. `multilingual-e5-small` needs this:
+  `pgt_chunks('multilingual-e5-small', body, prefix => 'passage: ')`, and then
+  `pgt_embed('multilingual-e5-small', 'passage: ' || chunk)`.
+- A NULL or blank text gives no rows.
+
+Databases loaded with 0.5.0 or older do not have the function. Load every
+installed model again, in one command, to add it; the weights and your
+embeddings stay as they are.
+
+Store the pieces in a table of their own. This does for `contracts (id, body)`
+what the section above did with a column:
+
+```sql
+create table contract_chunks (
+  contract_id bigint not null references contracts (id) on delete cascade,
+  idx         int not null,
+  start_pos   int not null,
+  chunk       text not null,
+  embedding   vector(384) not null,      -- the model's Dim
+  primary key (contract_id, idx)
+);
+
+create function contracts_chunk() returns trigger language plpgsql as $$
+begin
+  delete from contract_chunks where contract_id = new.id;
+  insert into contract_chunks
+  select new.id, idx, start_pos, chunk, pgt_embed('all-minilm', chunk)::vector
+  from pgt_chunks('all-minilm', new.body);
+  return null;
+end $$;
+create trigger contracts_chunk after insert or update of body on contracts
+  for each row execute function contracts_chunk();
+```
+
+The pieces of the rows that already exist, one contract per commit. As before,
+you can call it again after it stops, and from several sessions at once:
+
+```sql
+create procedure contracts_chunk_backfill(wait boolean default false) language plpgsql as $$
+declare
+  contract bigint;
+begin
+  for contract in select id from contracts order by id loop
+    if wait then
+      perform from contracts where id = contract for update;
+    else
+      perform from contracts where id = contract for update skip locked;
+    end if;
+    if found then
+      insert into contract_chunks
+      select c.id, p.idx, p.start_pos, p.chunk, pgt_embed('all-minilm', p.chunk)::vector
+      from contracts c, pgt_chunks('all-minilm', c.body) p
+      where c.id = contract
+        and not exists (select from contract_chunks where contract_id = contract);
+    end if;
+    commit;
+  end loop;
+end $$;
+```
+
+```sql
+call contracts_chunk_backfill();              -- alone, outside a transaction block
+call contracts_chunk_backfill(wait => true);  -- once, when all the sessions are done
+create index on contract_chunks using hnsw (embedding vector_cosine_ops);
+```
+
+The first call skips contracts that another transaction has locked at that
+moment; the last one waits for them. Then search. This takes the 40 nearest
+pieces (the index is approximate and can miss one) and shows the best one of each contract, for up to five contracts:
+
+```sql
+with hits as materialized (
+  select contract_id, start_pos, chunk,
+         embedding <=> (select pgt_embed('all-minilm', 'early termination')::vector) as distance
+  from contract_chunks
+  order by distance
+  limit 40
+), best as (
+  select distinct on (contract_id) * from hits order by contract_id, distance
+)
+select * from best order by distance limit 5;
+```
 
 ## Upgrading
 

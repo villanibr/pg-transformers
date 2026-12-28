@@ -9,7 +9,8 @@
 --   pgt_word(key, idx, chunk bytea)   -- word-embedding table, ordered
 --   pgt_vocab(key, kind text, data text)  -- kind: 'wordpiece'|'spm'|'nfkc',
 --                                         JSON made by pg_transformers/tokenizer_data.py
--- Load a model into the session with pgt_load(key); embed with pgt_embed(key, text).
+-- Load a model into the session with pgt_load(key); embed with pgt_embed(key, text);
+-- split long texts with pgt_chunks(key, text).
 --
 -- pg_transformers/load.py runs this file inside the transaction that loads the
 -- models, so keep it free of statements that lock a table when there is
@@ -41,6 +42,9 @@ DO $$ BEGIN
   PERFORM set_config('pgt.definer', coalesce(string_agg(oid::text, ' '), ''), false)
   FROM pg_proc WHERE prosecdef AND proname LIKE 'pgt\_%'
                  AND pronamespace = quote_ident(current_schema())::regnamespace;
+  -- is this the install that adds pgt_chunks?
+  PERFORM set_config('pgt.new_chunks', (to_regprocedure(
+    format('%I.pgt_chunks(text,text,int,int,text)', current_schema())) IS NULL)::text, false);
 END $$;
 
 -- pre-0.3 installs have a one-argument pgt_load; drop it so the call
@@ -602,6 +606,196 @@ CREATE OR REPLACE FUNCTION pgt_embed(mkey text, input text) RETURNS float4[] LAN
   return plv8.find_function("pgt_embed_ids(text,int[])")(mkey, ids);
 $js$;
 
+-- Splits a text into pieces that fit the model, because pgt_embed ignores what
+-- comes after the limit. For each piece:
+--   idx        1, 2, 3...
+--   start_pos  substr(input, start_pos, length(chunk)) = chunk
+--   tokens     cardinality(pgt_tokenize(mkey, prefix || chunk)), never above max_tokens
+-- Every character that is not whitespace (\s in JavaScript, and U+0085) is in at
+-- least one piece.
+--   max_tokens  limit with the special tokens; default and maximum: the model's
+--   overlap     repeat up to this many tokens of a piece at the start of the next;
+--               default: a tenth of the room that max_tokens leaves for text
+--   prefix      what you put before each piece when you embed it ('passage: ');
+--               it takes room, but it is not in chunk
+CREATE OR REPLACE FUNCTION pgt_chunks(mkey text, input text, max_tokens int DEFAULT NULL,
+    overlap int DEFAULT NULL, prefix text DEFAULT '')
+RETURNS TABLE (idx int, start_pos int, tokens int, chunk text) LANGUAGE plv8 STABLE ROWS 10 AS $js$
+  if (input === null || input === undefined) return;
+  if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
+  var MIN_ROOM = 32, MAX_PREFIX = 10000;   // tokens, UTF-16 units
+  var FRAGMENT = 128;                      // UTF-16 units to count at once inside a word
+  var HEAD = 20000;                        // UTF-16 units to count first
+  var INSIDE = 0, WORD = 1, LINE = 2, SENTENCE = 3, PARAGRAPH = 4;   // how good a cut is
+  var m = globalThis.__pgt2[mkey], max = m.meta.maxn;
+  var limit = max_tokens == null ? max : max_tokens, before = prefix == null ? '' : prefix;
+  if (limit > max)
+    plv8.elog(ERROR, 'pgt_chunks: max_tokens is ' + limit + ", but '" + mkey + "' takes at most " + max);
+  if (before.length > MAX_PREFIX)
+    plv8.elog(ERROR, 'pgt_chunks: the prefix is longer than ' + MAX_PREFIX + ' characters');
+
+  // Count with the real tokenizers, on a copy of the cache entry that stops one
+  // token after the limit. A Symbol as key, so that SQL cannot reach the copy.
+  var tokenize = plv8.find_function(m.kind === 'spm' ? 'pgt_tok_spm(text,text)' : 'pgt_tok_wordpiece(text,text)');
+  var counter = Symbol('pgt_chunks'), SPECIAL = 2;
+  var checked = Date.now();
+  function count(s) {
+    // PostgreSQL sees a cancel or statement_timeout only when SQL runs
+    if (Date.now() - checked > 100) { plv8.execute('select 1'); checked = Date.now(); }
+    return tokenize(counter, s).length;
+  }
+  globalThis.__pgt2[counter] = { vocab: m.vocab, kind: m.kind, meta: { maxn: Math.max(limit, 0) + 1 } };
+  try {
+    var room = limit - count(before);
+    if (room < MIN_ROOM)
+      plv8.elog(ERROR, 'pgt_chunks: max_tokens ' + limit + ' leaves less than ' + MIN_ROOM +
+        ' tokens for text' + (before ? ' after the prefix' : ''));
+    var repeat = overlap == null ? Math.floor(room / 10) : overlap;
+    if (repeat < 0 || repeat > room / 2)
+      plv8.elog(ERROR, 'pgt_chunks: overlap must be between 0 and ' + Math.floor(room / 2) + ', half of the room for text');
+
+    // positions in SQL characters, which are bytes in a SQL_ASCII database
+    var bytes = plv8.execute("select getdatabaseencoding() = 'SQL_ASCII' as b")[0].b, at = 0, position = 1, rows = 0;
+    function emit(from, to, n) {
+      for (; at < from; at++) {
+        var u = input.charCodeAt(at), low = u >= 0xDC00 && u < 0xE000;
+        // a surrogate pair is one character of four bytes
+        position += !bytes ? (low ? 0 : 1) : u < 0x80 ? 1 : u < 0x800 || (u >= 0xD800 && u < 0xE000) ? 2 : 3;
+      }
+      plv8.return_next({ idx: ++rows, start_pos: position, tokens: n, chunk: input.slice(from, to) });
+    }
+
+    // U+0085 is whitespace for Unicode and the tokenizers, but not for \s
+    var words = /[^\s\u0085]+/g, first = input.search(words), last = input.length;
+    if (first < 0) return;
+    while (/[\s\u0085]/.test(input[last - 1])) last--;
+    // The start of a very long text shows sooner that it does not fit. That matters
+    // because nothing can cancel one count(), which takes seconds for a word of
+    // some megabytes. Such a word that is a single unknown token still does.
+    if (last - first <= HEAD || count(before + input.substr(first, HEAD)) <= limit) {
+      var whole = count(before + input.slice(first, last));
+      if (whole <= limit) { emit(first, last, whole); return; }
+    }
+
+    // Atoms: words, or parts of long ones. Atom i is input[starts[i], ends[i]),
+    // levels[i] tells how good a cut after it is, and sums[i] is the number of
+    // tokens before it. Whitespace separates tokens, so the sums are close to the
+    // count of the whole; count() decides in the end.
+    var starts = [], ends = [], levels = [], sums = [0];
+    var largest = Math.max(MIN_ROOM / 4, Math.min(Math.floor(room / 4), repeat || room));
+    // a place to cut inside a word: near the middle, not inside a surrogate
+    // pair, and if possible not before an accent or in an emoji sequence
+    function middle(from, to) {
+      var half = (from + to) >> 1, k, any = 0;
+      function good(k) {
+        var u = input.charCodeAt(k);
+        if (u >= 0xDC00 && u < 0xE000) return false;
+        any = any || k;
+        return !/^(?:[\u0300-\u036f\u200d\u3099\u309a\ufe00-\ufe0f]|\ud83c[\udffb-\udfff])/.test(input.substr(k, 2)) &&
+          input.charCodeAt(k - 1) !== 0x200D;
+      }
+      for (k = half; k > from; k--) if (good(k)) return k;
+      for (k = half + 1; k < to; k++) if (good(k)) return k;
+      return any;    // 0 for a single character
+    }
+    function add(from, to, level) {
+      var n = to - from > FRAGMENT ? Infinity : count(input.slice(from, to)) - SPECIAL;
+      var k = n > largest ? middle(from, to) : 0, i = starts.length;
+      if (k) { add(from, k, INSIDE); add(k, to, level); return; }
+      if (n === 0 && i) {      // invisible characters: part of the atom before them
+        ends[i - 1] = to; levels[i - 1] = Math.max(levels[i - 1], level);
+        return;
+      }
+      starts.push(from); ends.push(to); levels.push(level); sums.push(sums[i] + n);
+    }
+
+    var TAIL = 20;      // UTF-16 units of a word to look at for its end
+    var CLOSE = '["\'\u201d\u2019\u00bb)\\]]*$';
+    var stop = new RegExp('[.!?\u2026\u061f\u0964\u0965\u1362\u17d4\u3002\uff01\uff1f]' + CLOSE);
+    var dot = new RegExp('\\.' + CLOSE);
+    // these and single letters ("J.", "S.A.") mostly go on after the dot
+    var abbreviation = new RegExp('(?:^|[^A-Za-z\u00c0-\u00ff])(?:[A-Za-z\u00c0-\u00ff]|dra?|sra?s?|exm[oa]|ilm[oa]|' +
+      'profa?|min|des|rel|arts?|inc|fls?|proc|cf|av|eng|adv|mrs?|ms|st|vs|mme|mlle)\\.' + CLOSE, 'i');
+    // "5.1.", "Art. 10.", "## 5." and "Section XII." at the start of a line name what follows
+    var number = /^[(\u00a7]*(?:[\d.]+[\u00ba\u00aa\u00b0]?|[IVXLCDM]+)[.)]*$/, LABEL_WORDS = 3;
+    var closing = /^[\u201d\u2019\u00bb)\]]+$/;       // French puts a space before the closing mark
+    // How good a cut is between two words; nth: place of the first one in its line
+    function levelAfter(word, gap, next, nth) {
+      var lines = gap.replace(/\r\n/g, '\n').match(/[\n\r\u0085\u2028]/g);
+      if (/[\f\u2029]/.test(gap) || (lines && lines.length > 1)) return PARAGRAPH;
+      var tail = word.slice(-TAIL), ends = stop.test(tail) && !closing.test(next);
+      if (ends && dot.test(tail))
+        ends = !abbreviation.test(tail) && !(nth <= LABEL_WORDS && number.test(tail)) &&
+          !(lines ? /^[a-z\u00df-\u00ff](?!\))/ : /^[a-z\u00df-\u00ff0-9]/).test(next);
+      return ends ? SENTENCE : lines ? LINE : WORD;
+    }
+    words.lastIndex = first;
+    var word = words.exec(input), level, newLine = true, nth, ending = '';
+    while (word) {
+      var from = word.index, to = from + word[0].length, next = words.exec(input);
+      nth = newLine ? 1 : nth + 1;
+      ending = closing.test(word[0]) ? (ending + word[0]).slice(-TAIL) : word[0];
+      var gap = next ? input.slice(to, next.index) : '';
+      level = next ? levelAfter(ending, gap, next[0], nth) : PARAGRAPH;
+      newLine = /[\n\r\f\u0085\u2028\u2029]/.test(gap);
+      // Chinese and Japanese have no space after a sentence
+      var sentences = /[\u3002\uff01\uff1f\uff61]+[\u300d\u300f\uff09\u201d\u2019]*/g, hit;
+      while ((hit = sentences.exec(word[0])) && word.index + sentences.lastIndex < to) {
+        add(from, word.index + sentences.lastIndex, SENTENCE);
+        from = word.index + sentences.lastIndex;
+      }
+      add(from, to, level);
+      word = next;
+    }
+
+    // The best end of a piece that starts at atom i and may go up to `fit`. It
+    // must be at least half full, not counting what it repeats, unless the rest
+    // then fits in one more piece.
+    function bestEnd(i, done, fit) {
+      var least = (room + sums[done] - sums[i]) / 2, total = sums[starts.length], pick = fit;
+      for (var j = fit - 1; j > done && levels[pick - 1] < PARAGRAPH; j--) {
+        if (sums[j] - sums[i] < least && total - sums[j] > room - repeat) break;
+        if (levels[j - 1] > levels[pick - 1]) pick = j;
+      }
+      return pick;
+    }
+    // i: first atom of the piece; done: atoms in the pieces before; fit: end of
+    // what fits. Every piece ends after the one before it.
+    for (var i = 0, done = 0, fit = 0; done < starts.length; ) {
+      while (fit < starts.length && sums[fit + 1] - sums[i] <= room) fit++;
+      if (fit <= done && i < done) { i = done; continue; }      // no room for new text: repeat nothing
+      fit = Math.max(fit, done + 1);
+      var end = fit === starts.length ? fit : bestEnd(i, done, fit), n;
+      // the sums were too low: go back in growing steps
+      for (var back = 1; (n = count(before + input.slice(starts[i], ends[end - 1]))) > limit && end > done + 1; back *= 2)
+        end = bestEnd(i, done, Math.max(done + 1, end - back));
+      if (n > limit) {
+        if (i < done) { i = done; continue; }
+        var k = middle(starts[i], ends[i]), part = Math.floor((sums[i + 1] - sums[i]) / 2);
+        if (!k) plv8.elog(ERROR, 'pgt_chunks: one character does not fit in ' + limit + ' tokens; use a larger max_tokens');
+        starts.splice(i + 1, 0, k); ends.splice(i, 0, k); levels.splice(i, 0, INSIDE);
+        sums.splice(i + 1, 0, sums[i] + part);
+        fit = i;
+        continue;
+      }
+      emit(starts[i], ends[end - 1], n);
+      if (end === starts.length) break;
+
+      // the next piece starts at the best cut in the last `repeat` tokens
+      var start = i, best = -1;
+      done = i = end;
+      for (var j = end - 1; j > start && sums[end] - sums[j] <= repeat && repeat; j--) {
+        var rank = Math.min(levels[j - 1], SENTENCE);
+        if (rank >= best) { best = rank; i = j; }
+      }
+      for (back = 1; i < done && count(input.slice(starts[i], ends[done - 1])) - SPECIAL > repeat; back *= 2)
+        i = Math.min(done, i + back);
+    }
+  } finally {
+    delete globalThis.__pgt2[counter];
+  }
+$js$;
+
 -- throughput helper: embed each id-array `reps` times (skips tokenization)
 CREATE OR REPLACE FUNCTION pgt_bench_ids(mkey text, id_arrays text, reps int) RETURNS float8 LANGUAGE plv8 AS $js$
   if (!globalThis.__pgt2 || !globalThis.__pgt2[mkey]) plv8.execute("select pgt_load($1)", [mkey]);
@@ -631,6 +825,11 @@ DO $$ DECLARE r record; BEGIN
   IF NOT has_function_privilege('public', 'pgt_load(text,text)', 'execute') THEN
     REVOKE EXECUTE ON FUNCTION pgt_load_chunk(bytea, text), pgt_parse_vocab(text) FROM PUBLIC;
   END IF;
+  -- a new pgt_chunks stays closed where PUBLIC lost pgt_tokenize
+  IF current_setting('pgt.new_chunks')::boolean
+     AND NOT has_function_privilege('public', 'pgt_tokenize(text,text)', 'execute') THEN
+    REVOKE EXECUTE ON FUNCTION pgt_chunks(text, text, int, int, text) FROM PUBLIC;
+  END IF;
 END $$;
 
 -- The functions find each other and the tables by name. Fix the schema they look
@@ -639,7 +838,8 @@ END $$;
 DO $$ DECLARE f regprocedure; BEGIN
   FOREACH f IN ARRAY ARRAY['pgt_load(text,text)', 'pgt_load_chunk(bytea,text)', 'pgt_parse_vocab(text)',
     'pgt_tok_wordpiece(text,text)', 'pgt_tok_spm(text,text)', 'pgt_tokenize(text,text)',
-    'pgt_embed_ids(text,int[])', 'pgt_embed(text,text)', 'pgt_bench_ids(text,text,int)']::regprocedure[]
+    'pgt_embed_ids(text,int[])', 'pgt_embed(text,text)', 'pgt_chunks(text,text,int,int,text)',
+    'pgt_bench_ids(text,text,int)']::regprocedure[]
   LOOP
     EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, %I, pg_temp', f, current_schema());
     IF f::oid::text = ANY (string_to_array(current_setting('pgt.definer'), ' ')) THEN
