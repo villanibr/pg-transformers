@@ -11,7 +11,7 @@ x86_64 containers).
   `16-3.1.10` tag of the same image reproduces the plv8 3.1.x (V8 9.7)
   environment of AWS RDS/Aurora on PostgreSQL 14-17; start it with
   `PGT_PLV8_TAG=16-3.1.10 docker compose -f docker/compose.yml up -d --wait`.
-  That tag is for tests, because its PostgreSQL stays at 16.14. It can only be
+  That tag is for tests, because its plv8 gets no security fixes. It can only be
   pulled: plv8 3.1.10 no longer builds from source,
   because V8 removed the tag it checks out.
 - For an existing server, install plv8 3.1+ from your distro packages or from

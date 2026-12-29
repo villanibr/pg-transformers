@@ -617,8 +617,11 @@ build and the export from the [Quickstart](#quickstart) first. If `load` prints
 a warning that the weights or the tokenizer changed, reconnect the sessions that
 use the models and recompute the embeddings.
 
-The Docker images include pgvector since 0.6.0. To move the database from the
-repository to the new image, make a backup and run this while the old container
+From 0.6, only `git pull` and `pip install -e .` are needed.
+
+The Docker images include pgvector since 0.6.0, and 0.7.0 cut their download
+from about 390 MB to 175 MB. To move the database from the repository to the
+new image, make a backup and run this while the old container
 still exists. Do not run `docker compose down` first: the new container would
 start empty.
 

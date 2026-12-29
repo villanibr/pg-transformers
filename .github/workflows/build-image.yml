@@ -5,6 +5,11 @@
 name: build-image
 on:
   workflow_dispatch:
+    inputs:
+      keep-as:
+        description: Keep the public images of now as <tag>-<this>, for example 0.6.2
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,7 +31,7 @@ jobs:
         arch: [amd64, arm64]
         include:
           # plv8 3.1.10 no longer builds (see docker/Dockerfile.plv31), so 16
-          # adds pgvector to the image that has it
+          # takes the plv8 files from the image that has them
           - version: 16-3.1.10
             base: ghcr.io/villanibr/postgres-plv8:16-3.1.10-base@sha256:145e8821fbee3dba8a911649bff3b26ab041c809079eac55ac82492d289b14f7
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
@@ -70,6 +75,8 @@ jobs:
             -c "select 'still ' || 'connected'" 2>&1 | tee out.txt
           test "$(grep -c 'canceling statement' out.txt)" = 2
           grep -q 'still connected' out.txt
+      - name: the server can check certificates
+        run: docker exec db test -s /etc/ssl/certs/ca-certificates.crt
 
   # both CPUs under one tag, which nobody uses yet
   candidate:
@@ -112,6 +119,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: keep the public images of now
+        if: inputs.keep-as
+        env:
+          KEEP: ${{ inputs.keep-as }}
+        # A name that exists stays as it is: when this job runs again, the public
+        # tags may already have moved.
+        run: |
+          for tag in 16-3.1.10 17-3.2.5 18-3.2.5 19-3.2.5; do
+            docker buildx imagetools inspect "$IMAGE:$tag-$KEEP" > /dev/null ||
+              docker buildx imagetools create -t "$IMAGE:$tag-$KEEP" "$IMAGE:$tag"
+          done
       - name: move the public tags
         run: |
           move() { docker buildx imagetools create "${@:2}" "$IMAGE:$1-$GITHUB_RUN_ID"; }

@@ -41,14 +41,22 @@ models; run `pytest tests/` locally after exporting and loading them.
 The database images are public:
 `ghcr.io/villanibr/postgres-plv8`, with the tags `17-3.2.5`, `18-3.2.5`,
 `19-3.2.5` and `16-3.1.10`, all built by the `build-image` workflow from
-`docker/Dockerfile`. They contain plv8 and pgvector. plv8 3.1.10 no longer
-builds, so the last one starts from an image that already has it, kept as
-`16-3.1.10-base`. Never delete that tag. Its PostgreSQL stays at 16.14, without
-later security fixes: use it for tests, not for a server.
+`docker/Dockerfile`. They are the official `postgres` images plus plv8, pgvector and
+`ca-certificates`, without compilers. To compile another extension in an image
+based on them, install `postgresql-server-dev-$PG_MAJOR` first.
+
+plv8 3.1.10 no longer builds, so `16-3.1.10` takes its files from an image that
+already has them, kept as `16-3.1.10-base`. Never delete that tag. Use
+`16-3.1.10` for tests, not for a server: PostgreSQL 16.16
+[asks](https://www.postgresql.org/docs/16/release-16-16.html) to rebuild
+extensions for full protection against CVE-2026-6460.
 
 To go back to an earlier image, point the public tag at an earlier run. Each
-run keeps its images as `<tag>-<run id>`, and the last images without pgvector
-are `17-3.2.5-0.5.0`, `18-3.2.5-0.5.0`, `19-3.2.5-0.5.0` and `16-3.1.10-base`:
+run keeps its images as `<tag>-<run id>`, and the
+input `keep-as` of `build-image` keeps the public images of that moment as
+`<tag>-<keep-as>`. The last images with the build tools are `<tag>-0.6.2`. The
+last ones without pgvector are `17-3.2.5-0.5.0`, `18-3.2.5-0.5.0`,
+`19-3.2.5-0.5.0` and `16-3.1.10-base`:
 
 ```sh
 image=ghcr.io/villanibr/postgres-plv8
