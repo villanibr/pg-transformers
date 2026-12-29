@@ -390,6 +390,9 @@ order by embedding <=> (select pgt_embed('all-minilm', 'early termination')::vec
 limit 5;
 ```
 
+For searches with numbers, codes or names, see
+[Searching by meaning and by words](#searching-by-meaning-and-by-words).
+
 A NULL text gets a NULL embedding. Do not mark `pgt_embed` as `IMMUTABLE` to
 use it in a generated column: PostgreSQL computes such columns again during a
 restore, possibly before the model tables have their rows, and your table can
@@ -507,6 +510,96 @@ with hits as materialized (
 )
 select * from best order by distance limit 5;
 ```
+
+## Searching by meaning and by words
+
+Search by meaning often misses numbers, codes and names, such as the contract
+`2024/0817`. PostgreSQL's full-text search finds the number, but misses a text
+that says the same thing in other words. You can run both on the table from
+[Long documents](#long-documents) and merge the two lists. Write the language of
+your texts instead of `english` (`portuguese`, for example) in both blocks. The
+first one rewrites the table and blocks it meanwhile, so on a large table choose
+a quiet moment:
+
+```sql
+alter table contract_chunks add column words tsvector
+  generated always as (to_tsvector('english', chunk)) stored;
+create index on contract_chunks using gin (words);
+```
+
+```sql
+with search as materialized (
+  select pgt_embed('all-minilm', t)::vector as embedding,
+         replace(plainto_tsquery('english', t)::text, ' & ', ' | ')::tsquery as words
+  from (values ('early termination 2024/0817')) as v (t)
+), by_meaning as materialized (
+  select contract_id, idx, embedding <=> (select embedding from search) as distance
+  from contract_chunks
+  where (select embedding from search) is not null
+  order by distance limit 50
+), by_words as materialized (
+  select contract_id, idx, ts_rank(words, (select words from search)) as score
+  from contract_chunks
+  where words @@ (select words from search)
+  order by score desc, contract_id, idx limit 50
+), places as (
+  select contract_id, idx, row_number() over (order by distance, contract_id, idx) as place
+  from by_meaning
+  union all
+  select contract_id, idx, row_number() over (order by score desc, contract_id, idx)
+  from by_words
+)
+select contract_id, start_pos, chunk
+from places join contract_chunks using (contract_id, idx)
+group by contract_id, idx, start_pos, chunk
+order by sum(1.0 / (5 + place)) desc, contract_id, idx
+limit 5;
+```
+
+Each list gives a piece `1 / (5 + place)` points, and the five pieces with the
+most points win. The word search looks for any of the words, because a question
+rarely has all of them in one piece.
+
+We measured this way of merging on public texts: 2,487 searches in English and
+Portuguese over contracts, official rules and questions with answers, with four
+models in English, five in Portuguese and no vector index. This is how often a
+right text was among the first five, as the average of the two languages:
+
+| Search | by meaning | by words | merged |
+|---|---|---|---|
+| The same idea in other words | 51% | 42% | 53% |
+| An exact number or name | 25% | 71% | 70% |
+| Both ("termination fine in the Acme contract") | 55% | 59% | 65% |
+
+- If your searches are only of the first kind, merging can hurt: it gained up to 9
+  points with `multilingual-minilm`, and lost up to 5 with `bge-m3` and 4 with
+  `serafim-335m` in Portuguese.
+- The pieces had up to 400 characters, shorter than the ones `pgt_chunks` makes
+  by default. The first row counts whole texts, by their best piece; the others
+  count pieces.
+- Half of the exact searches changed the spelling, like `lei 8443/1992` for
+  `Lei 8.443/1992`. In the last row, the English questions come from
+  [LegalBench-RAG](https://arxiv.org/abs/2408.10343); a language model wrote the
+  Portuguese ones, and we added the name of the document to each.
+- We chose this version after seeing the results of a similar one, which gave
+  rare words more weight. That one was planned before the test and did 1 point
+  better on average, but needs a table of word counts. In Portuguese searches
+  of the last kind it did no better than its word search alone (86.8% and 87.0%);
+  this one got 83.0%, and its word search 80.9%.
+- With the vector index, the merged search found 1 to 4 points less in the last
+  two rows (one model per language).
+- Put the title of the document in its pieces. A piece from page 18 seldom says
+  which contract it belongs to. Without titles, the last row dropped from 65% to
+  36%; its searches always name the document. If `contracts` has a `title`,
+  change the trigger function and the backfill of the last section: pass
+  `prefix => coalesce(title || E'\n', '')` to `pgt_chunks`, and store and embed
+  `coalesce(title || E'\n', '') || chunk`. Let the trigger fire on
+  `update of body, title`. If the table already has pieces, delete them and run
+  the backfill again. `start_pos` still counts from the start of `body`.
+- The word search finds a number only as the text writes it: `8443/1992` does not
+  find `8.443/1992`.
+- A search with many common words takes longer, because PostgreSQL has to rank
+  every piece that has one of them.
 
 ## Upgrading
 
