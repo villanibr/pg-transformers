@@ -1,9 +1,10 @@
 [project]
 name = "pg-transformers"
-version = "0.6.1"
+version = "0.6.2"
 description = "Transformer sentence embeddings inside PostgreSQL: plv8 + WebAssembly, no native extensions"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "numpy",
@@ -25,7 +26,7 @@ pg-transformers = "pg_transformers.cli:main"
 Repository = "https://github.com/villanibr/pg-transformers"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]  # the first with license as an SPDX string
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
