@@ -76,7 +76,7 @@ jobs:
           test "$(grep -c 'canceling statement' out.txt)" = 2
           grep -q 'still connected' out.txt
       - name: the server can check certificates
-        run: docker exec db test -s /etc/ssl/certs/ca-certificates.crt
+        run: docker exec -u postgres db openssl x509 -noout -subject -in /etc/ssl/certs/ca-certificates.crt
 
   # both CPUs under one tag, which nobody uses yet
   candidate:
@@ -124,11 +124,17 @@ jobs:
         env:
           KEEP: ${{ inputs.keep-as }}
         # A name that exists stays as it is: when this job runs again, the public
-        # tags may already have moved.
+        # tags may already have moved. Any error but "not found" stops the job.
         run: |
           for tag in 16-3.1.10 17-3.2.5 18-3.2.5 19-3.2.5; do
-            docker buildx imagetools inspect "$IMAGE:$tag-$KEEP" > /dev/null ||
+            if error=$(docker buildx imagetools inspect "$IMAGE:$tag-$KEEP" 2>&1 > /dev/null); then
+              echo "$tag-$KEEP exists"
+            elif [[ $error == *"$tag-$KEEP: not found"* ]]; then
               docker buildx imagetools create -t "$IMAGE:$tag-$KEEP" "$IMAGE:$tag"
+            else
+              echo "$error"
+              exit 1
+            fi
           done
       - name: move the public tags
         run: |

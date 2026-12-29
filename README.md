@@ -634,6 +634,11 @@ docker compose -f docker/compose.yml up -d --pull always --wait
 Keep the tag: with another PostgreSQL version, the new container starts empty or
 does not start.
 
+Since 0.7.0 the images no longer contain Python and the files for compiling
+other extensions, and the PostgreSQL 16 one has no `curl` and `wget`. If you
+need them, install them in an image of your own, or stay on the old image by
+adding `-0.6.2` to the tag.
+
 If you had installed pgvector in the old container, also run
 `alter extension vector update;` in each database that uses it, and read the
 [notes on pgvector 1.0](https://github.com/pgvector/pgvector#upgrade-notes).

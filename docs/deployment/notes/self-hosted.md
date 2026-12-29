@@ -7,7 +7,8 @@ x86_64 containers).
   3.2.5 + pgvector 1.0.0 on port 5432, pulling the prebuilt multi-arch image from
   `ghcr.io/villanibr/postgres-plv8` (amd64 + arm64). To compile
   plv8 from source instead, add the override: `docker compose -f
-  docker/compose.yml -f docker/compose.build.yml up -d --build`. The
+  docker/compose.yml -f docker/compose.build.yml up -d --build`, without
+  `PGT_PLV8_TAG`: it always builds PostgreSQL 17. The
   `16-3.1.10` tag of the same image reproduces the plv8 3.1.x (V8 9.7)
   environment of AWS RDS/Aurora on PostgreSQL 14-17; start it with
   `PGT_PLV8_TAG=16-3.1.10 docker compose -f docker/compose.yml up -d --wait`.
